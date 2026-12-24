@@ -3,7 +3,7 @@
 use super::cf::{CFEqual, NIL, Owned, Ref};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSString, ns_string};
-use std::{cell::OnceCell, ops::Range, path::Path};
+use std::{cell::Cell, ops::Range, path::Path};
 use tingkey::inline::{Draft, Editor, Position};
 
 #[repr(C)]
@@ -85,10 +85,39 @@ pub(super) fn secure() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Insertion {
+    Native,
+    Chromium,
+    WeChat,
+}
+
+fn insertion(
+    bundle: Option<&str>,
+    multiline: bool,
+    chromium: bool,
+    can_replace: impl FnOnce() -> Result<bool, &'static str>,
+) -> Result<Insertion, &'static str> {
+    // Chromium can advertise writable AXSelectedText but ignore the write.
+    if chromium {
+        return Ok(Insertion::Chromium);
+    }
+    if can_replace()? {
+        return Ok(Insertion::Native);
+    }
+    // WeChat 4.2.1 chat areas expose a writable selection but explicitly
+    // report read-only selected text. Never extend this to search fields
+    // or other applications that happen to expose the same AX properties.
+    if multiline && bundle == Some("com.tencent.xinWeChat") {
+        return Ok(Insertion::WeChat);
+    }
+    Err("输入框不支持直接替换选中文字")
+}
+
 pub(super) struct Focus {
     pid: i32,
     element: Owned,
-    deferred: OnceCell<bool>,
+    insertion: Cell<Insertion>,
 }
 impl Focus {
     pub fn current(pid: i32) -> Option<Self> {
@@ -104,7 +133,7 @@ impl Focus {
             Some(Self {
                 pid,
                 element,
-                deferred: OnceCell::new(),
+                insertion: Cell::new(Insertion::Native),
             })
         }
     }
@@ -119,51 +148,69 @@ impl Focus {
         attr(&self.element, ns_string!("AXSubrole"))
             .is_ok_and(|s| equals(&s, ns_string!("AXSecureTextField")))
     }
-    pub fn draft(&self) -> Option<Draft> {
-        let role = attr(&self.element, ns_string!("AXRole")).ok()?;
-        if ![
-            ns_string!("AXTextArea"),
-            ns_string!("AXTextField"),
-            ns_string!("AXComboBox"),
-        ]
-        .iter()
-        .any(|name| equals(&role, name))
+    fn writable(&self, name: &NSString) -> Result<bool, &'static str> {
+        let mut value = 0;
+        if unsafe { AXUIElementIsAttributeSettable(self.element.raw(), string(name), &mut value) }
+            != 0
         {
-            return None;
+            return Err("无法查询输入框的写入能力");
         }
+        Ok(value != 0)
+    }
+    pub fn draft(&self) -> Result<Draft, &'static str> {
         let e = self.element.raw();
+        if unsafe { AXUIElementSetMessagingTimeout(e, 0.05) } != 0 {
+            return Err("无法设置输入框响应超时");
+        }
+        let role = attr(&self.element, ns_string!("AXRole")).map_err(|_| "无法识别控件类型")?;
+        let multiline = equals(&role, ns_string!("AXTextArea"));
+        if !multiline
+            && !equals(&role, ns_string!("AXTextField"))
+            && !equals(&role, ns_string!("AXComboBox"))
+        {
+            return Err("当前控件未提供支持的文本框类型");
+        }
+        if !self.writable(ns_string!("AXSelectedTextRange"))? {
+            return Err("无法设置文字选区");
+        }
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid);
+        let chromium = app
+            .as_ref()
+            .and_then(|app| app.bundleURL())
+            .and_then(|url| url.path())
+            .is_some_and(|path| {
+                let frameworks = Path::new(&path.to_string()).join("Contents/Frameworks");
+                frameworks.join("Electron Framework.framework").is_dir()
+                    || frameworks
+                        .join("Google Chrome Framework.framework")
+                        .is_dir()
+                    || frameworks.join("Chromium Framework.framework").is_dir()
+            });
+        let bundle = app
+            .and_then(|a| a.bundleIdentifier())
+            .map(|s| s.to_string());
+        let method = insertion(bundle.as_deref(), multiline, chromium, || {
+            self.writable(ns_string!("AXSelectedText"))
+        })?;
         unsafe {
-            if AXUIElementSetMessagingTimeout(e, 0.05) != 0 {
-                return None;
-            }
-            for name in [
-                ns_string!("AXSelectedTextRange"),
-                ns_string!("AXSelectedText"),
-            ] {
-                if name == ns_string!("AXSelectedText") && self.asynchronous() {
-                    continue;
-                }
-                let mut writable = 0;
-                if AXUIElementIsAttributeSettable(e, string(name), &mut writable) != 0
-                    || writable == 0
-                {
-                    return None;
-                }
-            }
             let mut names = NIL;
             if AXUIElementCopyParameterizedAttributeNames(e, &mut names) != 0 {
-                return None;
+                return Err("无法查询文字核对能力");
             }
-            let names = Owned::take(names)?;
+            let names = Owned::take(names).ok_or("输入框没有提供文字核对能力")?;
+            if CFGetTypeID(names.raw()) != CFArrayGetTypeID() {
+                return Err("输入框返回的辅助功能信息无效");
+            }
             let all = CFRange {
                 location: 0,
                 length: CFArrayGetCount(names.raw()),
             };
             if CFArrayContainsValue(names.raw(), all, string(ns_string!("AXStringForRange"))) == 0 {
-                return None;
+                return Err("无法按范围核对本次写入的文字");
             }
         }
-        Draft::begin(self)
+        self.insertion.set(method);
+        Draft::begin(self).ok_or("已有选区或无法核对光标和字符数")
     }
     fn set(&self, name: &NSString, value: Ref) -> bool {
         self.current_and_safe()
@@ -172,21 +219,31 @@ impl Focus {
     }
 }
 
+/// Read only control capabilities and selection geometry. This never calls
+/// matches, select or replace_selection, and never asks for AXValue.
+pub fn probe_editor() -> Result<&'static str, &'static str> {
+    if secure() {
+        return Err("安全输入已开启");
+    }
+    let pid = foreground().ok_or("无法获取前台应用")?;
+    let focus = Focus::current(pid).ok_or("无法获取焦点控件，请检查辅助功能权限和输入焦点")?;
+    if focus.password() {
+        return Err("密码框禁止语音输入");
+    }
+    focus.draft()?;
+    if !focus.current_and_safe() {
+        return Err("检查期间输入焦点已变化");
+    }
+    Ok(match focus.insertion.get() {
+        Insertion::Native => "原生文字替换",
+        Insertion::Chromium => "Chromium 定向输入",
+        Insertion::WeChat => "微信多行输入框定向输入",
+    })
+}
+
 impl Editor for Focus {
     fn asynchronous(&self) -> bool {
-        *self.deferred.get_or_init(|| {
-            NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid)
-                .and_then(|app| app.bundleURL())
-                .and_then(|url| url.path())
-                .is_some_and(|path| {
-                    let frameworks = Path::new(&path.to_string()).join("Contents/Frameworks");
-                    frameworks.join("Electron Framework.framework").is_dir()
-                        || frameworks
-                            .join("Google Chrome Framework.framework")
-                            .is_dir()
-                        || frameworks.join("Chromium Framework.framework").is_dir()
-                })
-        })
+        self.insertion.get() != Insertion::Native
     }
     fn position(&self) -> Option<Position> {
         let e = &self.element;
@@ -255,5 +312,56 @@ impl Editor for Focus {
         }
         let value = NSString::from_str(text);
         self.set(ns_string!("AXSelectedText"), string(&value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wechat_area_accepts_read_only_selected_text() {
+        assert_eq!(
+            insertion(Some("com.tencent.xinWeChat"), true, false, || Ok(false)),
+            Ok(Insertion::WeChat)
+        );
+    }
+
+    #[test]
+    fn wechat_exception_is_not_used_for_search_or_other_apps() {
+        for (id, multiline) in [
+            (Some("com.tencent.xinWeChat"), false),
+            (Some("com.tencent.xinWeChat.helper"), true),
+            (Some("com.tencent.qq"), true),
+            (None, true),
+        ] {
+            assert!(insertion(id, multiline, false, || Ok(false)).is_err());
+        }
+        assert!(
+            insertion(Some("com.tencent.xinWeChat"), true, false, || Err(
+                "timeout"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn native_and_chromium_keep_their_existing_paths() {
+        for id in [
+            Some("com.apple.TextEdit"),
+            Some("com.tencent.xinWeChat"),
+            None,
+        ] {
+            assert_eq!(
+                insertion(id, true, false, || Ok(true)),
+                Ok(Insertion::Native)
+            );
+        }
+        assert_eq!(
+            insertion(Some("sh.kettu.app"), true, true, || panic!(
+                "unexpected AX write probe"
+            )),
+            Ok(Insertion::Chromium)
+        );
     }
 }

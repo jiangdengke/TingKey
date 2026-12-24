@@ -266,7 +266,8 @@ pub(super) fn type_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Chromium exposes writable selected text but can silently ignore AX writes.
+/// Chromium can silently ignore AX writes. WeChat chat areas can expose
+/// a writable range without a writable selected-text attribute.
 /// Deliver only to the original process, with the physical Command flag cleared.
 /// An empty replacement is allowed only with a verified, nonempty selection.
 pub(super) fn replace_in_process(pid: i32, text: &str) -> bool {

@@ -22,13 +22,16 @@ app="dist/TingKey.app/Contents/MacOS/TingKey"
 "$app" --diagnose
 "$app" --smoke-test
 "$app" --probe-tap
+"$app" --probe-editor
 tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 ```
 
 - `--diagnose` 显示权限、配置可读性和识别方式。兼容模式另显示当前输入源和豆包检测结果。不会读取钥匙串或连接服务。
 - `--smoke-test` 启动原生菜单，检查识别设置、未授权和已完成两种引导状态。不注册登录项、不安装监听、不打开麦克风、不读取凭据。可加环境变量 `TINGKEY_SETUP_PREVIEW="$PWD/target/setup.png"` 测试窗口关闭和再显示，保存模拟首次使用的引导界面。
 - `--probe-tap` 在已有权限时创建并立即释放 CGEventTap，不进入监听循环、不发键。
+- `--probe-editor` 运行后有 5 秒时间切到目标应用、把光标放进输入框。它使用与正式录音相同的控件预检，报告写入方式或未通过的原因，不读输入内容、不发键、不录音、不联网。预检通过后仍需试说，确认控件会响应和正确回报文字变化。命令行进程的辅助功能权限可能和已安装的听键不同。
 - 日志在 `~/Library/Logs/TingKey/TingKey.log`，设置 `debug` 可查看状态转换。启动时若旧日志达到 1 MiB，会保留一份 `.log.1`。同一用户仅允许一个正常运行实例。
+- 排查首字慢时，临时设置 `log_level = "debug"`，在空白输入框说一句长话，结束后恢复原日志级别。以麦克风开始录音为起点，`first_send_ms` 表示首包发出时间，`first_partial_ms` 表示首次收到可显示的中间结果，`first_confirmed_ms` 表示首次通过辅助功能确认已有文字。对照 `phase=Tail`（已松手）和 `phase=Transcribing`（已停止采集）可判断文字出现在哪个阶段。重连会再次记录首包时间。耗时不包含长按阈值，也不代表用户开口的准确时刻。
 
 ## 常规构建用 GitHub Actions
 
@@ -66,7 +69,7 @@ git push origin "refs/tags/v$version"
 
 ## 代码结构
 
-通过 [Just Talk 流式识别实现](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/asr.go) 和[断线处理](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/recovery.go) 核对协议，使用 Rust 独立实现。默认使用 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`、200 ms 分包和二遍识别。语音服务返回的文字不再交给其他大模型处理。听键保留原生菜单栏、右 Command 手势和默认无剪贴板输出。
+通过 [Just Talk 流式识别实现](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/asr.go) 和[断线处理](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/recovery.go) 核对协议，使用 Rust 独立实现。默认使用 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async` 和二遍识别。能安全实时更新时使用 100 ms 音频包，按[实时语音识别接口](https://docs.volcengine.com/docs/doubao-voice/bidirectional-streaming-automatic-speech-recognition-websocket?lang=zh)开启首字加速。只输出最终结果时沿用 200 ms 分包。语音服务返回的文字不再交给其他大模型处理。听键保留原生菜单栏、右 Command 手势和默认无剪贴板输出。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -89,7 +92,9 @@ git push origin "refs/tags/v$version"
 
 **人工验证**　在一台 Apple Silicon Mac 上，0.3.1 使用火山引擎流式语音识别 2.0 小时版，已确认长按右 Command 录音、松手识别并输入文字的完整流程。实时输入分别通过了模拟流式服务、AppKit 单行和多行文本框、独立的 Electron 44.9.2 普通和富文本输入框测试。后者是外部测试目标，听键自身无需安装 Electron。
 
-0.4.1 在 Kettu 对话框中使用真实语音测试，已确认按住右 Command 时文字会随说话内容更新，松手后最终结果正常。其他应用的兼容性仍需分别验证。
+听键 0.4.1 在 Kettu 对话框中通过了真实语音测试，听键 0.4.3 在微信 4.2.1 的「文件传输助手」中通过了同样的测试。两次均确认长按右 Command 期间文字逐步出现，松手后正常定稿。其他应用的兼容性仍需分别验证。
+
+微信适配限于 `com.tencent.xinWeChat` 的多行文本框。微信 4.2.1 的聊天框允许设置 `AXSelectedTextRange`，声明支持 `AXStringForRange`，但 `AXSelectedText` 不可写。听键复用定向 Unicode 输入和异步确认机制。其他应用若缺少写入或核对能力，继续采用松手输入。打开调试日志可查看退出实时模式的原因，不记录应用名称或输入内容。
 
 **仍需实机验收**　请分别验证双击免按、Esc 取消、连续短句、切换窗口、不同编辑器上屏、钥匙串授权弹窗、睡眠唤醒、权限撤销、登录自启与资源占用。兼容模式还需按豆包输入法版本验证实际切换、提交和恢复。
 

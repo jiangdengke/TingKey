@@ -4,7 +4,10 @@
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -22,7 +25,10 @@ use uuid::Uuid;
 
 const ENDPOINT: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
 const MAX_RESULT: usize = 8 * 1024 * 1024;
-const PACKET: usize = 6400; // 200 ms at 16 kHz, mono, signed 16-bit PCM
+// 16 kHz, mono, signed 16-bit PCM. A live packet fits one AudioQueue buffer.
+const LIVE_PACKET: usize = 3200; // 100 ms
+const PACKET: usize = 6400; // 200 ms for final-only output
+const ACCELERATE_SCORE: u8 = 12; // Volcengine supports 0..=20.
 const LIMIT: usize = 32_000 * 301;
 const FINAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -109,13 +115,19 @@ fn frame(kind: u8, encoding: u8, data: &[u8]) -> Message {
     Message::Binary(buf.into())
 }
 
-fn init(hotwords: &[String]) -> Message {
+fn init(hotwords: &[String], live: bool) -> Message {
     let mut params = json!({
         "user":{"uid":"tingkey"},
         "audio":{"format":"pcm","codec":"raw","rate":16000,"bits":16,"channel":1},
         "request":{"model_name":"bigmodel","enable_itn":true,"enable_punc":true,
             "enable_ddc":false,"enable_nonstream":true,"result_type":"full","show_utterances":true}
     });
+    if live {
+        // Let the first pass show tentative characters early. The second
+        // pass still corrects the full sentence, including punctuation.
+        params["request"]["enable_accelerate_text"] = json!(true);
+        params["request"]["accelerate_score"] = json!(ACCELERATE_SCORE);
+    }
     if !hotwords.is_empty() {
         let words: Vec<_> = hotwords.iter().map(|w| json!({"word":w})).collect();
         params["request"]["corpus"] = json!({"context":json!({"hotwords":words}).to_string()});
@@ -218,15 +230,57 @@ impl Audio {
     }
 }
 
+/// Keep one publisher across retries. Replayed audio initially describes only
+/// the start of the sentence. Do not replace a longer draft with that prefix.
+struct Updates<F> {
+    publish: Option<F>,
+    shown: usize,
+    catch_up: usize,
+    started: Instant,
+}
+
+impl<F: FnMut(&str)> Updates<F> {
+    fn new(publish: Option<F>) -> Self {
+        Self {
+            publish,
+            shown: 0,
+            catch_up: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn partial(&mut self, text: &str) {
+        let Some(publish) = &mut self.publish else {
+            return;
+        };
+        let len = text.chars().count();
+        if len < self.catch_up {
+            return;
+        }
+        if self.shown == 0 {
+            tracing::debug!(
+                first_partial_ms = self.started.elapsed().as_millis() as u64,
+                "ASR first partial"
+            );
+        }
+        self.catch_up = 0;
+        self.shown = len;
+        publish(text);
+    }
+}
+
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     socket: WebSocketStream<S>,
     audio: &mut Audio,
     rx: &mut Receiver<Vec<u8>>,
     hotwords: &[String],
-    mut partial: impl FnMut(&str),
+    updates: &mut Updates<impl FnMut(&str)>,
 ) -> Result<String> {
+    let live = updates.publish.is_some();
+    let packet = if live { LIVE_PACKET } else { PACKET };
+    updates.catch_up = updates.shown;
     let (mut sink, mut stream) = socket.split();
-    timeout(Duration::from_secs(15), sink.send(init(hotwords)))
+    timeout(Duration::from_secs(15), sink.send(init(hotwords, live)))
         .await
         .map_err(|_| Failure::Timeout)?
         .map_err(map_error)?;
@@ -235,7 +289,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let mut text = None;
     let mut deadline = tokio::time::Instant::now();
     loop {
-        let send_ready = !last && (audio.done || audio.data.len() - sent >= PACKET);
+        let send_ready = !last && (audio.done || audio.data.len() - sent >= packet);
         tokio::select! {
             _ = tokio::time::sleep_until(deadline), if last => return Err(Failure::Timeout),
             incoming = stream.next() => {
@@ -245,8 +299,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                         if let Some(next) = new_text && text.as_ref() != Some(&next) {
                             // result_type=full: each hypothesis supersedes the
                             // previous one, and may correct earlier words.
-                            if !final_packet && !last {
-                                partial(&next);
+                            // Even after the audio tail, the first usable
+                            // hypothesis can arrive before the final pass.
+                            if !final_packet {
+                                updates.partial(&next);
                             }
                             text = Some(next);
                         }
@@ -264,11 +320,15 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             _ = std::future::ready(()), if send_ready => {
-                let end = audio.data.len().min(sent + PACKET);
+                let end = audio.data.len().min(sent + packet);
                 last = audio.done && end == audio.data.len();
                 let msg = frame(if last { 0x22 } else { 0x20 }, 0, &audio.data[sent..end]);
                 timeout(Duration::from_secs(15), sink.send(msg))
                     .await.map_err(|_| Failure::Timeout)?.map_err(map_error)?;
+                if sent == 0 {
+                    tracing::debug!(first_send_ms = updates.started.elapsed().as_millis() as u64,
+                        "ASR first audio packet");
+                }
                 sent = end;
                 if last { deadline = tokio::time::Instant::now() + FINAL_TIMEOUT; }
             }
@@ -276,14 +336,41 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 }
+
+// Called only after AudioQueueStart. Overlap DNS and TCP with the first
+// microphone buffer. Do not authenticate or submit a request without PCM.
+async fn prepare<S>(
+    audio: &mut Audio,
+    rx: &mut Receiver<Vec<u8>>,
+    dial: impl Future<Output = Result<S>>,
+) -> Result<S> {
+    let first = async {
+        while audio.data.is_empty() && !audio.done {
+            audio.next(rx).await?;
+        }
+        if audio.data.is_empty() {
+            return Err(Failure::NoSpeech);
+        }
+        Ok(())
+    };
+    let ((), socket) = tokio::try_join!(biased; first, dial)?;
+    Ok(socket)
+}
+
 async fn connect(
     keys: &Keys,
     resource: &str,
+    audio: &mut Audio,
+    rx: &mut Receiver<Vec<u8>>,
 ) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>> {
+    let socket = prepare(audio, rx, async {
+        TcpStream::connect(("openspeech.bytedance.com", 443))
+            .await
+            .map_err(|_| Failure::Network)
+    })
+    .await?;
+    socket.set_nodelay(true).map_err(|_| Failure::Network)?;
     let req = request(keys, resource)?;
-    let socket = TcpStream::connect(("openspeech.bytedance.com", 443))
-        .await
-        .map_err(|_| Failure::Network)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_RESULT))
         .max_frame_size(Some(MAX_RESULT));
@@ -299,29 +386,22 @@ pub async fn transcribe(
     resource: &str,
     words: &[String],
     mut rx: Receiver<Vec<u8>>,
-    mut partial: impl FnMut(&str),
+    partial: Option<impl FnMut(&str)>,
 ) -> Result<String> {
     let mut audio = Audio::default();
-    // Wait for actual input before authenticating.
-    audio.next(&mut rx).await?;
-    if audio.done {
-        return Err(Failure::NoSpeech);
-    }
+    let mut updates = Updates::new(partial);
     for delay in [0, 1, 2, 4] {
         if delay != 0 {
+            tracing::debug!(retry_delay_s = delay, "ASR reconnect");
             sleep(Duration::from_secs(delay)).await;
         }
-        let attempt = match timeout(Duration::from_secs(10), connect(keys, resource)).await {
-            Ok(Ok(socket)) => {
-                exchange(socket, &mut audio, &mut rx, words, |text| {
-                    // Reconnects replay audio from the beginning. Keep the current
-                    // draft stable until a replay delivers a complete final result.
-                    if delay == 0 {
-                        partial(text);
-                    }
-                })
-                .await
-            }
+        let attempt = match timeout(
+            Duration::from_secs(10),
+            connect(keys, resource, &mut audio, &mut rx),
+        )
+        .await
+        {
+            Ok(Ok(socket)) => exchange(socket, &mut audio, &mut rx, words, &mut updates).await,
             Ok(Err(e)) => Err(e),
             Err(_) => Err(Failure::Timeout),
         };
@@ -417,6 +497,7 @@ mod tests {
         let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
         let (tx, mut rx) = mpsc::channel(4);
         let mut audio = Audio::default();
+        let mut updates = Updates::new(None::<fn(&str)>);
         let words = ["听键".to_string()];
         let server = async move {
             let start = remote.next().await.unwrap().unwrap().into_data();
@@ -426,6 +507,9 @@ mod tests {
             assert_eq!(params["audio"]["bits"], 16);
             assert_eq!(params["audio"]["channel"], 1);
             assert_eq!(params["request"]["result_type"], "full");
+            assert_eq!(params["request"]["enable_nonstream"], true);
+            assert!(params["request"].get("enable_accelerate_text").is_none());
+            assert!(params["request"].get("accelerate_score").is_none());
             assert!(
                 params["request"]["corpus"]["context"]
                     .as_str()
@@ -453,7 +537,7 @@ mod tests {
         };
         let run = async {
             tokio::join!(
-                exchange(client, &mut audio, &mut rx, &words, |_| {}),
+                exchange(client, &mut audio, &mut rx, &words, &mut updates),
                 server
             )
         };
@@ -469,11 +553,21 @@ mod tests {
         let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
         let (tx, mut rx) = mpsc::channel(4);
         let (notify, mut updates) = mpsc::unbounded_channel();
+        let mut publisher = Updates::new(Some(move |s: &str| notify.send(s.to_owned()).unwrap()));
         let mut audio = Audio::default();
         let server = async move {
-            remote.next().await.unwrap().unwrap();
-            tx.send(vec![0; PACKET]).await.unwrap();
-            remote.next().await.unwrap().unwrap();
+            let init = remote.next().await.unwrap().unwrap().into_data();
+            let params: Value = serde_json::from_slice(&init[8..]).unwrap();
+            assert_eq!(params["request"]["enable_accelerate_text"], true);
+            assert_eq!(params["request"]["accelerate_score"], ACCELERATE_SCORE);
+            assert_eq!(params["request"]["enable_nonstream"], true);
+            assert_eq!(params["request"]["result_type"], "full");
+            // Supply exactly 100 ms, without closing the stream or sending
+            // a second buffer until the first words reach the publisher.
+            tx.send(vec![0; 3200]).await.unwrap();
+            let packet = remote.next().await.unwrap().unwrap().into_data();
+            assert_eq!(packet[1], 0x20);
+            assert_eq!(number(&packet, 4), Ok(3200));
             for (seq, text) in [(1, "我想卖"), (2, "我想卖"), (3, "我想买书")] {
                 remote
                     .send(Message::Binary(reply(1, Some(seq), text, true).into()))
@@ -496,9 +590,7 @@ mod tests {
         };
         let run = async {
             tokio::join!(
-                exchange(client, &mut audio, &mut rx, &[], |s| notify
-                    .send(s.to_owned())
-                    .unwrap()),
+                exchange(client, &mut audio, &mut rx, &[], &mut publisher),
                 server
             )
         };
@@ -510,15 +602,18 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn replay_after_premature_final_includes_all_audio() {
         let (tx, mut rx) = mpsc::channel(4);
-        tx.send(vec![0; PACKET]).await.unwrap();
+        tx.send(vec![0; LIVE_PACKET]).await.unwrap();
         let mut audio = Audio::default();
+        let mut updates = Updates::new(Some(|_: &str| {
+            panic!("premature final must not be published")
+        }));
         let (a, b) = tokio::io::duplex(65536);
         let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
         let abort = async move {
             remote.next().await.unwrap().unwrap();
             let frame = remote.next().await.unwrap().unwrap().into_data();
-            assert_eq!(frame.len(), PACKET + 8);
+            assert_eq!(frame.len(), LIVE_PACKET + 8);
             remote
                 .send(Message::Binary(reply(3, Some(-1), "discard", false).into()))
                 .await
@@ -526,15 +621,13 @@ mod tests {
         };
         let first = async {
             tokio::join!(
-                exchange(client, &mut audio, &mut rx, &[], |_| panic!(
-                    "premature final must not be published"
-                )),
+                exchange(client, &mut audio, &mut rx, &[], &mut updates),
                 abort
             )
         };
         let (err, ()) = timeout(Duration::from_secs(2), first).await.unwrap();
         assert_eq!(err, Err(Failure::Network));
-        assert_eq!(audio.data.len(), PACKET);
+        assert_eq!(audio.data.len(), LIVE_PACKET);
         tx.send(vec![0; 48]).await.unwrap();
         drop(tx);
         let (a, b) = tokio::io::duplex(65536);
@@ -543,7 +636,7 @@ mod tests {
         let replay = async move {
             remote.next().await.unwrap().unwrap();
             let frame = remote.next().await.unwrap().unwrap().into_data();
-            assert_eq!(frame.len(), PACKET + 8);
+            assert_eq!(frame.len(), LIVE_PACKET + 8);
             assert_eq!(frame[1], 0x20);
             let frame = remote.next().await.unwrap().unwrap().into_data();
             assert_eq!(frame.len(), 48 + 8);
@@ -553,10 +646,121 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let second =
-            async { tokio::join!(exchange(client, &mut audio, &mut rx, &[], |_| {}), replay) };
+        let second = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &[], &mut updates),
+                replay
+            )
+        };
         let (result, ()) = timeout(Duration::from_secs(2), second).await.unwrap();
         assert_eq!(result.as_deref(), Ok("complete"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dial_overlaps_input_but_does_not_proceed_without_audio() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut audio = Audio::default();
+        let (begun, wait) = tokio::sync::oneshot::channel();
+        let dial = async {
+            begun.send(()).unwrap();
+            Ok(42)
+        };
+        let run = async {
+            tokio::join!(prepare(&mut audio, &mut rx, dial), async {
+                wait.await.unwrap();
+                tx.send(vec![5; LIVE_PACKET]).await.unwrap();
+            })
+        };
+        let (socket, ()) = timeout(Duration::from_secs(1), run).await.unwrap();
+        assert_eq!(socket, Ok(42));
+        assert_eq!(audio.data, vec![5; LIVE_PACKET]);
+
+        let mut audio = Audio::default();
+        let dial = async {
+            drop(tx);
+            Ok(42)
+        };
+        assert_eq!(
+            prepare(&mut audio, &mut rx, dial).await,
+            Err(Failure::NoSpeech)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_catches_up_and_resumes_before_release() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut audio = Audio::default();
+        let (send, mut shown) = mpsc::unbounded_channel();
+        let mut updates = Updates::new(Some(|s: &str| send.send(s.to_string()).unwrap()));
+        // First connection had already delivered this draft to the editor.
+        updates.partial("今天去");
+        assert_eq!(shown.recv().await.as_deref(), Some("今天去"));
+        audio.data = vec![1; LIVE_PACKET];
+        let (a, b) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let server = async move {
+            remote.next().await.unwrap().unwrap();
+            remote.next().await.unwrap().unwrap();
+            for text in ["今", "今天去公园", "去公园"] {
+                remote
+                    .send(Message::Binary(reply(0, None, text, false).into()))
+                    .await
+                    .unwrap();
+            }
+            // Suppress the replayed prefix only. A real revision after
+            // catching up can still shorten the draft.
+            assert_eq!(shown.recv().await.as_deref(), Some("今天去公园"));
+            assert_eq!(shown.recv().await.as_deref(), Some("去公园"));
+            drop(tx);
+            assert_eq!(remote.next().await.unwrap().unwrap().into_data()[1], 0x22);
+            remote
+                .send(Message::Binary(reply(2, None, "去公园。", false).into()))
+                .await
+                .unwrap();
+        };
+        let run = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &[], &mut updates),
+                server
+            )
+        };
+        let (out, ()) = timeout(Duration::from_secs(2), run).await.unwrap();
+        assert_eq!(out.as_deref(), Ok("去公园。"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn short_utterance_publishes_while_waiting_for_second_pass() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(vec![0; 100]).await.unwrap();
+        drop(tx);
+        let (send, mut shown) = mpsc::unbounded_channel();
+        let mut updates = Updates::new(Some(|s: &str| send.send(s.to_owned()).unwrap()));
+        let mut audio = Audio::default();
+        let (a, b) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let server = async move {
+            remote.next().await.unwrap().unwrap();
+            assert_eq!(remote.next().await.unwrap().unwrap().into_data()[1], 0x22);
+            remote
+                .send(Message::Binary(reply(0, None, "好", false).into()))
+                .await
+                .unwrap();
+            assert_eq!(shown.recv().await.as_deref(), Some("好"));
+            remote
+                .send(Message::Binary(reply(2, None, "好。", false).into()))
+                .await
+                .unwrap();
+        };
+        let run = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &[], &mut updates),
+                server
+            )
+        };
+        let (out, ()) = timeout(Duration::from_secs(2), run).await.unwrap();
+        assert_eq!(out.as_deref(), Ok("好。"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -568,7 +772,7 @@ mod tests {
             secret: String::new(),
         };
         assert_eq!(
-            transcribe(&k, "", &[], rx, |_| {}).await,
+            transcribe(&k, "", &[], rx, None::<fn(&str)>).await,
             Err(Failure::NoSpeech)
         );
     }

@@ -484,12 +484,21 @@ impl App {
 }
 
 pub fn recording_changed() {
-    // Dispatch notifications contain no result. Only the current job can
-    // publish text, and already queued keyboard cancellation takes priority.
     with(|a| {
         if !a.sleeping && a.system.job.is_some() {
             a.render();
             a.timer.arm(0);
+        }
+    });
+}
+
+pub fn result_ready() {
+    // Already on the main queue. Drive the current session immediately,
+    // processing queued cancellations first. No need to redraw the menu and
+    // panel before each revision or wait for an additional timer callback.
+    with(|a| {
+        if !a.sleeping && a.system.job.is_some() {
+            a.drive();
         }
     });
 }

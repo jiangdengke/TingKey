@@ -15,6 +15,20 @@ mod setup;
 fn main() -> std::process::ExitCode {
     let mtm = objc2_foundation::MainThreadMarker::new().expect("macOS main thread");
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--probe-editor") {
+        println!("请在 5 秒内点入目标输入框。仅检查实时输入能力，不会读取文字或发键。");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return objc2::rc::autoreleasepool(|_| match platform::probe_editor() {
+            Ok(method) => {
+                println!("通过实时输入预检（{method}）。实际写入效果还需验证。");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("未通过实时输入预检（{reason}）。");
+                std::process::ExitCode::FAILURE
+            }
+        });
+    }
     let home = std::env::home_dir().expect("home directory");
     let paths = app::Paths::new(home);
     if args.iter().any(|arg| arg == "--probe-tap") {

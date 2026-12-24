@@ -7,6 +7,7 @@ mod input_source;
 mod keyboard;
 mod permissions;
 pub use cf::Timer;
+pub use editor::probe_editor;
 pub use input_source::{Inputs, Observer};
 pub use keyboard::{Filter, Sender, Tap, hold_evidence, physical};
 pub use permissions::{Permission, Permissions};

@@ -1,6 +1,6 @@
 [package]
 name = "tingkey"
-version = "0.4.1"
+version = "0.4.3"
 edition = "2024"
 description = "听键 · 按住说话，松手成字。"
 publish = false

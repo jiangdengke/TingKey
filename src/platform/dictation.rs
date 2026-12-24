@@ -9,11 +9,10 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::{
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, TryRecvError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tingkey::{
     asr::{self, Keys},
@@ -36,7 +35,7 @@ impl Partial {
             .lock()
             .is_ok_and(|mut slot| slot.replace(text.to_owned()).is_none());
         if notify {
-            dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
+            dispatch2::DispatchQueue::main().exec_async(crate::app::result_ready);
         }
     }
     fn take(&self) -> Option<String> {
@@ -52,7 +51,8 @@ pub struct Job {
     partial: Option<Partial>,
     pending: Option<String>,
     output: Output,
-    ready: Arc<AtomicBool>,
+    ready: Arc<OnceLock<Instant>>,
+    confirmed_first_text: bool,
     stop: Option<oneshot::Sender<()>>,
     cancel: Option<oneshot::Sender<()>>,
     results: Receiver<Outcome>,
@@ -72,7 +72,12 @@ impl Job {
             return Err("请勿在密码框中使用语音输入");
         }
         let draft = if cfg.live_input && cfg.output == Output::Unicode {
-            focus.as_ref().and_then(Focus::draft)
+            focus
+                .as_ref()
+                .ok_or("无法获取焦点控件")
+                .and_then(Focus::draft)
+                .inspect_err(|reason| tracing::debug!(reason, "实时输入不可用，松手后输入"))
+                .ok()
         } else {
             None
         };
@@ -81,7 +86,7 @@ impl Job {
         let (send, results) = mpsc::sync_channel(1);
         let (stop, stop_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel();
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(OnceLock::new());
         let started = ready.clone();
         let resource = cfg.resource_id.clone();
         let words = cfg.hotwords.clone();
@@ -102,7 +107,7 @@ impl Job {
                         })
                     });
                 if send.send(result).is_ok() {
-                    dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
+                    dispatch2::DispatchQueue::main().exec_async(crate::app::result_ready);
                 }
             })
             .map_err(|_| "无法创建识别线程")?;
@@ -115,6 +120,7 @@ impl Job {
             pending: None,
             output: cfg.output,
             ready,
+            confirmed_first_text: false,
             stop: Some(stop),
             cancel: Some(cancel),
             results,
@@ -122,7 +128,7 @@ impl Job {
     }
 
     pub fn started(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.get().is_some()
     }
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop.take() {
@@ -168,6 +174,26 @@ impl Job {
         self.pending.is_some() && !self.confirming()
     }
     pub fn poll(&mut self, finished: bool) -> Option<Result<(), &'static str>> {
+        let result = self.poll_result(finished);
+        if !self.confirmed_first_text
+            && !self.cancelling
+            && !matches!(result, Some(Err(_)))
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.has_text() && !d.waiting())
+            && let Some(start) = self.ready.get()
+        {
+            self.confirmed_first_text = true;
+            tracing::debug!(
+                first_confirmed_ms = start.elapsed().as_millis() as u64,
+                after_stop = self.stop.is_none(),
+                "ASR first editor confirmation"
+            );
+        }
+        result
+    }
+    fn poll_result(&mut self, finished: bool) -> Option<Result<(), &'static str>> {
         if self.confirming() {
             if let Err(err) = self.poll_draft() {
                 return Some(Err(err));
@@ -258,7 +284,7 @@ async fn run(
     keys: Keys,
     resource: String,
     words: Vec<String>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<OnceLock<Instant>>,
     mut stop: oneshot::Receiver<()>,
     partial: Option<Partial>,
 ) -> Outcome {
@@ -267,13 +293,10 @@ async fn run(
         return Err("录音过短");
     }
     let mut recorder = Some(audio::Recorder::start(tx)?);
-    ready.store(true, Ordering::Release);
+    let _ = ready.set(Instant::now());
     dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
-    let request = asr::transcribe(&keys, &resource, &words, rx, |text| {
-        if let Some(slot) = &partial {
-            slot.publish(text);
-        }
-    });
+    let publish = partial.map(|slot| move |text: &str| slot.publish(text));
+    let request = asr::transcribe(&keys, &resource, &words, rx, publish);
     tokio::pin!(request);
     let mut health = tokio::time::interval(Duration::from_millis(250));
     let mut last_count = 0;

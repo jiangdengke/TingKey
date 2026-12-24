@@ -47,6 +47,14 @@ jobs:
         run: bash scripts/check.sh --ci
 
       # ditto already archived the signed bundle, including its executable bits.
+      - name: Upload disk image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/TingKey.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload application
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

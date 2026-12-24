@@ -14,9 +14,29 @@ use tracing::level_filters::LevelFilter;
 
 pub const DEFAULT_TOML: &str = include_str!("../config.example.toml");
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Asr,
+    Ime,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Output {
+    Unicode,
+    Paste,
+    Copy,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub backend: Backend,
+    pub resource_id: String,
+    pub output: Output,
+    pub hotwords: Vec<String>,
+    pub stop_delay_ms: u64,
     pub trigger_hotkey: String,
     pub voice_hotkey: String,
     pub hold_threshold_ms: u64,
@@ -37,6 +57,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            backend: Backend::Asr,
+            resource_id: "volc.seedasr.sauc.duration".into(),
+            output: Output::Unicode,
+            hotwords: Vec::new(),
+            stop_delay_ms: 180,
             trigger_hotkey: "RightCommand".into(),
             voice_hotkey: "LeftOption".into(),
             hold_threshold_ms: 260,
@@ -61,10 +86,28 @@ impl Config {
         let cfg: Self =
             toml::from_str(text).map_err(|e| format!("TOML 配置错误：{}", e.message()))?;
         cfg.bindings()?;
+        if cfg.resource_id.is_empty()
+            || cfg.resource_id.len() > 128
+            || !cfg
+                .resource_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("请填写有效的火山引擎资源 ID".into());
+        }
+        if cfg.hotwords.len() > 100
+            || cfg
+                .hotwords
+                .iter()
+                .any(|w| w.trim().is_empty() || w.len() > 128)
+        {
+            return Err("最多支持 100 个非空热词，每个不超过 128 字节".into());
+        }
         if !matches!(LevelFilter::from_str(&cfg.log_level),Ok(l) if l!=LevelFilter::OFF) {
             return Err("log_level 应为 error、warn、info、debug 或 trace".into());
         }
         for (key, val, min, max) in [
+            ("stop_delay_ms", cfg.stop_delay_ms, 0, 2000),
             ("hold_threshold_ms", cfg.hold_threshold_ms, 80, 3000),
             ("double_click_ms", cfg.double_click_ms, 100, 1500),
             ("switch_timeout_ms", cfg.switch_timeout_ms, 100, 10000),
@@ -83,7 +126,7 @@ impl Config {
     pub fn bindings(&self) -> Result<(Hotkey, Hotkey), String> {
         let trigger: Hotkey = self.trigger_hotkey.parse()?;
         let voice: Hotkey = self.voice_hotkey.parse()?;
-        if trigger.overlaps(&voice) {
+        if self.backend == Backend::Ime && trigger.overlaps(&voice) {
             return Err("触发键与语音键不能共用物理按键".into());
         }
         Ok((trigger, voice))
@@ -107,6 +150,15 @@ pub fn ensure_file(path: &Path) -> std::io::Result<()> {
 
 /// Validate before replacing the file. Preserve hand-edited spacing and comments.
 pub fn update(path: &Path, changes: &[(&str, Value)]) -> Result<Config, String> {
+    update_with(path, changes, || Ok(()))
+}
+
+/// A failing Keychain write must leave the previous backend and resource intact.
+pub fn update_with(
+    path: &Path,
+    changes: &[(&str, Value)],
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<Config, String> {
     let old = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut doc = old
         .parse::<DocumentMut>()
@@ -129,10 +181,12 @@ pub fn update(path: &Path, changes: &[(&str, Value)]) -> Result<Config, String> 
     let result = file
         .write_all(text.as_bytes())
         .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path));
+        .map_err(|e| e.to_string())
+        .and_then(|_| before_commit())
+        .and_then(|_| fs::rename(&tmp, path).map_err(|e| e.to_string()));
     if let Err(e) = result {
         let _ = fs::remove_file(tmp);
-        return Err(e.to_string());
+        return Err(e);
     }
     Ok(config)
 }

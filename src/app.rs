@@ -1,18 +1,22 @@
 //! All AppKit, TIS and gesture state is serialized on the main run loop.
 //! The tap only filters edges and queues semantic signals; I/O runs after it returns.
 use crate::{
+    feedback::Feedback,
     logging::Log,
     menu,
     platform::{self, Filter, Inputs, Observer, Permissions, Sender, System, Tap, Timer},
+    setup,
 };
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSMenuItem, NSWorkspace,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSMenuItem,
+    NSWorkspace, NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
     NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
     NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
+use objc2_foundation::{
+    MainThreadMarker, NSBundle, NSNotification, NSObject, NSObjectProtocol, NSURL,
+};
 use std::{
     cell::RefCell,
     fs::{self, File},
@@ -21,22 +25,26 @@ use std::{
     time::{Instant, SystemTime},
 };
 use tingkey::{
-    config::{self, Config},
-    hotkey::{Hotkey, Matcher, Signal, modifier_flags},
+    config::{self, Backend, Config},
+    hotkey::{HoldGuard, Hotkey, Matcher, Signal, modifier_flags},
     state_machine::{Machine, Phase},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub struct Paths {
     pub home: PathBuf,
     pub config: PathBuf,
     log: PathBuf,
+    bundle: PathBuf,
+    completed: PathBuf,
 }
 impl Paths {
     pub fn new(home: PathBuf) -> Self {
         Self {
             config: home.join("Library/Application Support/TingKey/config.toml"),
             log: home.join("Library/Logs/TingKey/TingKey.log"),
+            bundle: NSBundle::mainBundle().bundlePath().to_string().into(),
+            completed: home.join("Library/Application Support/TingKey/setup-v1.done"),
             home,
         }
     }
@@ -55,6 +63,8 @@ struct App {
     config_error: bool,
     valid: bool,
     login_error: Option<String>,
+    credential_error: Option<&'static str>,
+    escape_down: bool,
     available: bool,
     access: Permissions,
     paused: bool,
@@ -67,12 +77,16 @@ struct App {
     disabled: bool,
     trigger: Hotkey,
     matcher: Matcher,
+    hold: HoldGuard,
     pending: Vec<(Signal, u64)>,
     machine: Machine,
     system: System,
     source_dirty: bool,
     _observer: Observer,
     menu: Option<menu::Menu>,
+    guide: Option<setup::Guide>,
+    feedback: Feedback,
+    frontmost: bool,
     timer: Timer,
 }
 
@@ -97,6 +111,8 @@ impl App {
         let (trigger, voice) = cfg.bindings().expect("validated bindings");
         let inputs = Inputs::new(mtm, paths.home.clone());
         let system = System {
+            keys: None,
+            job: None,
             inputs,
             voice,
             sender: Sender::default(),
@@ -110,6 +126,8 @@ impl App {
             valid,
             config_error: !valid,
             login_error: None,
+            credential_error: None,
+            escape_down: false,
             available: false,
             access: Permissions::check(),
             paused: false,
@@ -122,12 +140,16 @@ impl App {
             disabled: false,
             trigger,
             matcher: Matcher::default(),
+            hold: HoldGuard::default(),
             pending: Vec::new(),
             machine: Machine::default(),
             system,
             source_dirty: false,
             _observer: Observer::new(mtm),
             menu: None,
+            guide: None,
+            feedback: Feedback::new(mtm),
+            frontmost: false,
             timer: Timer::default(),
         }
     }
@@ -137,13 +159,20 @@ impl App {
     fn interrupt(&mut self) {
         self.pending.clear();
         self.matcher = Matcher::default();
+        self.hold.reset();
         self.machine.interrupt(&mut self.system);
+        self.feedback.clear();
     }
     fn close_tap(&mut self) {
         self.interrupt();
+        self.escape_down = false;
         self.tap = None;
     }
     fn detect(&mut self) {
+        if self.cfg.backend == Backend::Asr {
+            self.available = self.system.keys.is_some();
+            return;
+        }
         self.available = self
             .system
             .inputs
@@ -162,7 +191,7 @@ impl App {
             && !self.paused
             && !self.sleeping
             && !self.dialog
-            && self.access.ready()
+            && self.access.ready_for(self.cfg.backend == Backend::Asr)
             && self.available;
         if !wanted && self.tap.is_some() {
             self.close_tap();
@@ -177,10 +206,18 @@ impl App {
         }
     }
     fn preferences(&mut self) {
+        self.credential_error = None;
+        self.system.keys = None;
         if let Some(log) = &self.log {
             log.level(&self.cfg.log_level);
         }
         if !self.smoke && self.valid {
+            if self.cfg.backend == Backend::Asr {
+                match platform::credentials::load() {
+                    Ok(keys) => self.system.keys = keys,
+                    Err(e) => self.credential_error = Some(e),
+                }
+            }
             self.login_error = platform::login(self.cfg.launch_at_login).err();
             if self.login_error.is_some() {
                 warn!("login item needs attention");
@@ -221,9 +258,16 @@ impl App {
             return ("配置错误，请检查文件", WARN);
         }
         if !self.available {
+            if self.cfg.backend == Backend::Asr {
+                return (
+                    self.credential_error
+                        .unwrap_or("请打开语音识别设置，填写密钥"),
+                    WARN,
+                );
+            }
             return ("未找到可用的豆包输入法", WARN);
         }
-        if !self.access.ready() {
+        if !self.access.ready_for(self.cfg.backend == Backend::Asr) {
             return ("需要系统权限", "lock");
         }
         if self.tap.is_none() {
@@ -240,6 +284,24 @@ impl App {
                 ("就绪", "waveform")
             }
             Phase::Armed => ("等待长按", "waveform"),
+            Phase::Recording if self.system.job.as_ref().is_some_and(|j| !j.started()) => {
+                ("准备麦克风", "ellipsis")
+            }
+            Phase::Recording if self.machine.latched() => {
+                ("免按录音中，再按一次结束", "mic.circle.fill")
+            }
+            Phase::Recording => ("录音中", "mic.fill"),
+            Phase::Tail => ("正在收尾", "mic.fill"),
+            Phase::Transcribing
+                if self
+                    .system
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| j.waiting_for_release()) =>
+            {
+                ("请松开修饰键", "keyboard")
+            }
+            Phase::Transcribing => ("正在识别", "ellipsis"),
             Phase::Switching | Phase::Settling => ("正在切换输入法", "ellipsis"),
             Phase::Gap | Phase::Warmup | Phase::StartingTap => ("准备语音输入", "ellipsis"),
             Phase::Speaking if self.machine.latched() => {
@@ -252,9 +314,73 @@ impl App {
         }
     }
     fn render(&self) {
+        let (state, icon) = self.status();
         if let Some(menu) = &self.menu {
-            let (state, icon) = self.status();
             menu.update(state, icon, self.paused, self.cfg.launch_at_login);
+        }
+        if self.sleeping || self.paused || self.dialog || self.smoke {
+            self.feedback.clear();
+        } else if self.machine.streaming() {
+            let recording = self.machine.phase() != Phase::Transcribing
+                && self.system.job.as_ref().is_some_and(|job| job.started());
+            let message =
+                if recording && self.machine.phase() == Phase::Recording && !self.machine.latched()
+                {
+                    "录音中，松开结束"
+                } else {
+                    state
+                };
+            self.feedback.active(message, recording);
+        } else if let Some(error) = self.machine.error {
+            self.feedback.error(error, self.now());
+        } else {
+            self.feedback.clear();
+        }
+        if let Some(guide) = self.guide.as_ref().filter(|g| g.visible()) {
+            guide.update(&self.setup_state());
+        }
+    }
+    fn setup_state(&self) -> setup::State<'_> {
+        setup::State {
+            config: &self.cfg,
+            access: self.access,
+            available: self.available,
+            config_error: self.config_error,
+            credential_error: self.credential_error,
+            tap_live: self.tap.is_some(),
+            paused: self.paused,
+            installed: setup::in_applications(&self.paths.bundle, &self.paths.home),
+        }
+    }
+    fn show_guide(&mut self) {
+        if self.smoke || self.dialog {
+            return;
+        }
+        self.interrupt();
+        self.detect();
+        self.refresh();
+        if let Some(guide) = &self.guide {
+            guide.update(&self.setup_state());
+            guide.show();
+            self.frontmost = guide.focused();
+        }
+        self.render();
+        self.schedule();
+    }
+    fn dismiss_guide(&self) {
+        if self.setup_state().ready() && fs::write(&self.paths.completed, b"1\n").is_err() {
+            warn!("unable to save setup completion");
+        }
+        if let Some(guide) = &self.guide {
+            guide.hide();
+        }
+    }
+    fn check_guide(&mut self) {
+        if !self.smoke && !self.dialog && self.guide.as_ref().is_some_and(|g| g.visible()) {
+            self.detect();
+            self.refresh();
+            self.render();
+            self.schedule();
         }
     }
     fn schedule(&mut self) {
@@ -263,17 +389,30 @@ impl App {
         }
         let now = self.now();
         let mut at = self.check_at;
+        if let Some(due) = self.feedback.deadline() {
+            at = at.min(due);
+        }
         if let Some(due) = self.machine.deadline() {
             at = at.min(due);
         }
         if self.machine.needs_hold() {
             at = at.min(now + 500);
         }
+        if self
+            .system
+            .job
+            .as_ref()
+            .is_some_and(|j| j.waiting_for_release())
+        {
+            at = at.min(now + 100);
+        }
         self.timer.arm(at.saturating_sub(now));
     }
     fn drive(&mut self) {
         let now = self.now();
+        self.feedback.expire(now);
         let before = self.status();
+        let access_before = self.access;
         if now >= self.check_at || self.disabled {
             // Stat only; editor save-by-rename is supported. Defer application
             // during an active session so key-up always uses the original chord.
@@ -294,37 +433,71 @@ impl App {
                 .source_changed(now, &self.cfg, &mut self.system);
         }
         for (signal, when) in self.pending.drain(..) {
+            if signal == Signal::Press {
+                self.hold.reset();
+            }
             self.machine
                 .handle(signal, when, &self.cfg, &mut self.system);
         }
-        let checking_hold = self.machine.phase() != Phase::Armed
-            || self.machine.deadline().is_some_and(|t| now >= t);
-        if checking_hold
-            && self.machine.needs_hold()
-            && !self.trigger.keys().iter().copied().all(platform::physical)
-        {
-            // A lost key-up must neither start a voice nor count as a tap.
-            let signal = if self.machine.phase() == Phase::Armed {
-                Signal::Other
-            } else {
-                Signal::Release
-            };
-            self.matcher.reset();
-            self.machine
-                .handle(signal, now, &self.cfg, &mut self.system);
+        if self.machine.needs_hold() {
+            let evidence = platform::hold_evidence(&self.trigger);
+            let armed = self.machine.phase() == Phase::Armed;
+            let due = self.machine.deadline().is_some_and(|t| now >= t);
+            let held = self.hold.still_held(self.matcher.active(), evidence);
+            if armed && due {
+                debug!(?evidence, held, "checking trigger hold");
+            }
+            if (!armed || due) && !held {
+                // A lost key-up must neither start a voice nor count as a tap.
+                let signal = if self.machine.phase() == Phase::Armed {
+                    Signal::Other
+                } else {
+                    Signal::Release
+                };
+                self.matcher.reset();
+                self.machine
+                    .handle(signal, now, &self.cfg, &mut self.system);
+            }
         }
         self.machine.tick(now, &self.cfg, &mut self.system);
-        if self.status() != before {
+        if let Some(result) = self
+            .system
+            .job
+            .as_mut()
+            .and_then(|job| job.poll(self.machine.phase() == Phase::Transcribing))
+        {
+            self.system.job = None;
+            self.machine.asr_done(result);
+        }
+        if self.status() != before || self.access != access_before {
             self.render();
         }
         self.schedule();
     }
 }
 
+pub fn recording_changed() {
+    // Dispatch notifications contain no result. Only the current job can
+    // publish text, and already queued keyboard cancellation takes priority.
+    with(|a| {
+        if !a.sleeping && a.system.job.is_some() {
+            a.render();
+            a.timer.arm(0);
+        }
+    });
+}
+
 pub fn key(code: u16, down: bool, mut flags: u64, repeat: bool) -> Filter {
     with(|a| {
-        if a.tap.is_none() || a.disabled {
+        if a.tap.is_none() || a.disabled || a.frontmost {
             return Filter::Pass;
+        }
+        if code == 53 && a.escape_down {
+            a.escape_down = down;
+            if !down || repeat {
+                return Filter::Swallow;
+            }
+            a.escape_down = false;
         }
         // While latched, the synthetic Option flag can accompany the real
         // trigger. Remove only the synthetic side, leaving the other side intact.
@@ -360,6 +533,10 @@ pub fn key(code: u16, down: bool, mut flags: u64, repeat: bool) -> Filter {
                     a.timer.arm(0);
                 }
             }
+            if signal == Signal::Escape && a.machine.streaming() {
+                a.escape_down = true;
+                return Filter::Swallow;
+            }
             if signal == Signal::Escape
                 && matches!(
                     a.machine.phase(),
@@ -385,6 +562,9 @@ pub fn tap_disabled() {
 }
 pub fn source_changed(enabled: bool) {
     with(|a| {
+        if a.cfg.backend == Backend::Asr {
+            return;
+        }
         if enabled {
             a.detect();
             a.refresh();
@@ -402,14 +582,16 @@ pub fn wake() {
             return Some(a.mtm);
         }
         if a.smoke {
-            let verified = a.menu.as_ref().is_some_and(menu::Menu::ready);
+            let verified = a.menu.as_ref().is_some_and(menu::Menu::ready)
+                && menu::check_form(a.mtm, &a.cfg)
+                && a.guide.as_ref().is_some_and(|g| g.smoke(&a.cfg))
+                && a.feedback.smoke();
             if !verified {
-                eprintln!("AppKit 菜单安装失败");
+                eprintln!("AppKit 菜单或使用引导验证失败");
                 std::process::exit(1);
             }
             println!(
-                "AppKit menu and run loop OK · {}",
-                a.system.inputs.diagnosis(&a.cfg)
+                "AppKit menu and run loop OK · setup assistant OK · feedback OK · no microphone or network used"
             );
             return Some(a.mtm);
         }
@@ -423,6 +605,10 @@ pub fn wake() {
 }
 
 fn action(tag: isize, mtm: MainThreadMarker) {
+    if matches!(tag, menu::GUIDE | menu::PERMISSIONS) {
+        with(App::show_guide);
+        return;
+    }
     if tag == menu::QUIT {
         NSApplication::sharedApplication(mtm).terminate(None);
         return;
@@ -444,6 +630,7 @@ fn action(tag: isize, mtm: MainThreadMarker) {
         return;
     };
     let result = match tag {
+        menu::ASR => menu::recognition(mtm, &cfg, &path),
         menu::SHORTCUTS => {
             menu::shortcuts(mtm, &cfg).map(|values| config::update(&path, &values).map(|_| ()))
         }
@@ -452,10 +639,6 @@ fn action(tag: isize, mtm: MainThreadMarker) {
                 .map(|_| ()),
         ),
         menu::RELOAD => Some(Ok(())),
-        menu::PERMISSIONS => {
-            menu::permissions(mtm, Permissions::check());
-            None
-        }
         menu::DETECT => {
             if let Some(report) = with(|a| {
                 a.detect();
@@ -477,7 +660,7 @@ fn action(tag: isize, mtm: MainThreadMarker) {
             menu::message(
                 mtm,
                 concat!("TingKey · 听键  ", env!("CARGO_PKG_VERSION")),
-                "按住说话，松手成字。\n\nTingKey 使用已安装的豆包输入法，不采集声音、不保存输入内容。识别由豆包完成。",
+                "按住说话，松手成字。\n\n直连模式会将麦克风音频与热词发送给火山引擎识别。听键不保存录音或识别历史。兼容模式由已安装的豆包输入法识别。",
             );
             None
         }
@@ -502,6 +685,49 @@ fn action(tag: isize, mtm: MainThreadMarker) {
     });
 }
 
+fn reveal_bundle(path: &std::path::Path) {
+    let url = NSURL::fileURLWithPath(&objc2_foundation::NSString::from_str(
+        &path.to_string_lossy(),
+    ));
+    NSWorkspace::sharedWorkspace()
+        .activateFileViewerSelectingURLs(&objc2_foundation::NSArray::from_retained_slice(&[url]));
+}
+
+fn setup_action(tag: isize, mtm: MainThreadMarker) {
+    if let Some(permission) = setup::permission(tag) {
+        let Some(asr) = with(|a| a.cfg.backend == Backend::Asr) else {
+            return;
+        };
+        // The OS can run a nested event loop while asking. Release STATE first.
+        if let Some(link) = Permissions::check().request(permission, asr) {
+            menu::visit(mtm, link);
+        }
+        with(App::check_guide);
+        return;
+    }
+    match tag {
+        setup::DONE => {
+            with(|a| a.dismiss_guide());
+        }
+        setup::CHECK => {
+            let result = with(|a| a.reload());
+            if let Some(Err(e)) = result {
+                menu::message(mtm, "无法重新加载配置", &e);
+            }
+            with(App::check_guide);
+        }
+        setup::HELP => menu::visit(mtm, setup::DOCS),
+        setup::REVEAL => {
+            if let Some(bundle) = with(|a| a.paths.bundle.clone()) {
+                reveal_bundle(&bundle);
+                NSApplication::sharedApplication(mtm).terminate(None);
+            }
+        }
+        menu::ASR | menu::SHORTCUTS | menu::CONFIG => action(tag, mtm),
+        _ => {}
+    }
+}
+
 define_class!(
     // SAFETY: NSObject has no subclassing requirements. All action and
     // notification selectors below are used on the main run loop.
@@ -517,16 +743,36 @@ define_class!(
             self.subscribe();
             with(|a| {
                 a.menu = Some(menu::Menu::install(self.mtm(), self));
+                a.guide = Some(setup::Guide::new(self.mtm(),self));
                 a.preferences();
                 a.render();
                 a.check_at = a.now() + 2500;
                 if a.smoke {
                     a.timer.arm(250);
                 } else {
+                    if a.setup_state().should_open(a.paths.completed.is_file()){
+                        a.show_guide();
+                    }
                     a.schedule();
                 }
-                info!(available = a.available, ready = a.access.ready(), "TingKey started");
+                info!(available = a.available, ready = a.access.ready_for(a.cfg.backend==Backend::Asr), "TingKey started");
             });
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self,_sender:&NSApplication,_visible:bool)->bool{
+            with(App::show_guide);
+            false
+        }
+
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn activated(&self,_notification:&NSNotification){
+            with(|a|{a.frontmost=true; a.check_guide();});
+        }
+
+        #[unsafe(method(applicationDidResignActive:))]
+        fn deactivated(&self,_notification:&NSNotification){
+            with(|a|a.frontmost=false);
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -544,6 +790,11 @@ define_class!(
         #[unsafe(method(menuAction:))]
         fn menu_action(&self, sender: &NSMenuItem) {
             action(sender.tag(), self.mtm());
+        }
+
+        #[unsafe(method(setupAction:))]
+        fn setup_action(&self, sender:&NSButton){
+            setup_action(sender.tag(),self.mtm());
         }
 
         #[unsafe(method(willSleep:))]
@@ -615,12 +866,34 @@ pub fn run(mtm: MainThreadMarker, paths: Paths, smoke: bool) -> io::Result<()> {
     let mut lock = None;
     let mut log = None;
     if !smoke {
+        if setup::on_installer(&paths.bundle) {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            menu::message(
+                mtm,
+                "先将听键拖到「应用程序」",
+                "请在访达中把 TingKey.app 拖到「应用程序」文件夹，再从那里打开。首次启动会引导你设置语音识别和系统权限。",
+            );
+            if paths.bundle.starts_with("/Volumes") {
+                reveal_bundle(&paths.bundle);
+            }
+            return Ok(());
+        }
         platform::watch_exit();
         config::ensure_file(&paths.config)?;
         let file = File::create(paths.config.with_extension("lock"))?;
         match file.try_lock() {
             Ok(()) => lock = Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let app = NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                menu::message(
+                    mtm,
+                    "听键已在运行",
+                    "请从屏幕顶部菜单栏的听键图标打开「使用引导」。如果正在切换版本，请先在菜单中退出旧版，再打开新安装的 TingKey。",
+                );
+                return Ok(());
+            }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         log = Some(Log::open(&paths.log)?);

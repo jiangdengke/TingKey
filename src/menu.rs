@@ -1,12 +1,17 @@
 //! AppKit views and target/action wiring. Native controls inherit system appearance.
+use crate::platform::credentials;
 use objc2::{MainThreadOnly, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSImage, NSMenu, NSMenuItem, NSPopUpButton,
-    NSStatusBar, NSStatusItem, NSTextField, NSView, NSWorkspace,
+    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string};
 use std::path::Path;
-use tingkey::{config::Config, voice::Activation};
+use tingkey::{
+    asr::Keys,
+    config::{self, Backend, Config, Output},
+    voice::Activation,
+};
 use toml_edit::Value;
 
 pub const PAUSE: isize = 1;
@@ -19,6 +24,8 @@ pub const RELOAD: isize = 7;
 pub const LOG: isize = 8;
 pub const ABOUT: isize = 9;
 pub const QUIT: isize = 10;
+pub const ASR: isize = 11;
+pub const GUIDE: isize = 12;
 
 pub struct Menu {
     item: Retained<NSStatusItem>,
@@ -33,6 +40,30 @@ fn ns(s: &str) -> Retained<NSString> {
 
 impl Menu {
     pub fn install(mtm: MainThreadMarker, delegate: &AnyObject) -> Self {
+        // LSUIElement has no storyboard. Route editing shortcuts in the modal
+        // forms to the first responder, including paste in secure text fields.
+        let main = NSMenu::new(mtm);
+        let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("编辑"));
+        for (name, action, key) in [
+            ("剪切", sel!(cut:), "x"),
+            ("复制", sel!(copy:), "c"),
+            ("粘贴", sel!(paste:), "v"),
+            ("全选", sel!(selectAll:), "a"),
+        ] {
+            let row = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &ns(name),
+                    Some(action),
+                    &ns(key),
+                )
+            };
+            edit.addItem(&row);
+        }
+        let entry = NSMenuItem::new(mtm);
+        entry.setSubmenu(Some(&edit));
+        main.addItem(&entry);
+        NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.);
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -56,13 +87,15 @@ impl Menu {
         };
         let line = || menu.addItem(&NSMenuItem::separatorItem(mtm));
         let status = add("听键 · 正在启动", 0, "");
+        add("使用引导…", GUIDE, "");
         line();
         let pause = add("暂停语音输入", PAUSE, "");
+        add("语音识别设置…", ASR, "");
         add("快捷键设置…", SHORTCUTS, ",");
         let login = add("登录时自动启动", LOGIN, "");
         line();
         add("检查系统权限…", PERMISSIONS, "");
-        add("检测豆包输入法…", DETECT, "");
+        add("检测豆包输入法（兼容模式）…", DETECT, "");
         line();
         add("打开配置文件", CONFIG, "");
         add("重新加载配置", RELOAD, "r");
@@ -85,7 +118,7 @@ impl Menu {
             && self
                 .item
                 .menu(self.mtm)
-                .is_some_and(|m| m.numberOfItems() == 15)
+                .is_some_and(|m| m.numberOfItems() == 17 && m.itemWithTag(GUIDE).is_some())
     }
 
     pub fn update(&self, state: &str, icon: &str, paused: bool, login: bool) {
@@ -122,17 +155,15 @@ pub fn message(mtm: MainThreadMarker, title: &str, body: &str) {
     alert.addButtonWithTitle(ns_string!("好"));
     alert.runModal();
 }
-pub fn permissions(mtm: MainThreadMarker, access: crate::platform::Permissions) {
-    let alert = dialog(mtm, "系统权限", &access.report());
-    if !access.ready() {
-        alert.addButtonWithTitle(ns_string!("打开系统设置"));
-    }
-    alert.addButtonWithTitle(ns_string!("好"));
-    if alert.runModal() == NSAlertFirstButtonReturn
-        && !access.ready()
-        && let Some(url) = NSURL::URLWithString(&ns(access.request_next()))
+pub fn visit(mtm: MainThreadMarker, link: &str) {
+    if !NSURL::URLWithString(&ns(link))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
     {
-        NSWorkspace::sharedWorkspace().openURL(&url);
+        message(
+            mtm,
+            "无法打开链接",
+            "权限可在「系统设置 → 隐私与安全性」中手动开启。语音服务说明见 README。",
+        );
     }
 }
 pub fn open(mtm: MainThreadMarker, path: &Path) {
@@ -148,11 +179,153 @@ pub fn open(mtm: MainThreadMarker, path: &Path) {
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
+
+struct RecognitionForm {
+    view: Retained<NSView>,
+    backend: Retained<NSPopUpButton>,
+    output: Retained<NSPopUpButton>,
+    resource: Retained<NSTextField>,
+    app_id: Retained<NSTextField>,
+    secret: Retained<NSSecureTextField>,
+}
+impl RecognitionForm {
+    fn new(mtm: MainThreadMarker, cfg: &Config) -> Self {
+        let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 386., 180.));
+        let label = |title: &str, y: f64| {
+            let f = NSTextField::labelWithString(&ns(title), mtm);
+            f.setFrame(rect(0., y, 100., 22.));
+            view.addSubview(&f);
+        };
+        let choice = |title: &str, options: &[&str], idx: isize, y: f64| {
+            label(title, y);
+            let field = NSPopUpButton::initWithFrame_pullsDown(
+                NSPopUpButton::alloc(mtm),
+                rect(98., y, 286., 26.),
+                false,
+            );
+            for option in options {
+                field.addItemWithTitle(&ns(option));
+            }
+            field.selectItemAtIndex(idx);
+            view.addSubview(&field);
+            field
+        };
+        let backend = choice(
+            "识别方式",
+            &["直连豆包语音（火山引擎）", "豆包输入法（兼容模式）"],
+            isize::from(cfg.backend == Backend::Ime),
+            147.,
+        );
+        let output = choice(
+            "直连输出",
+            &["直接输入（保留剪贴板）", "复制并粘贴", "仅复制"],
+            match cfg.output {
+                Output::Unicode => 0,
+                Output::Paste => 1,
+                Output::Copy => 2,
+            },
+            112.,
+        );
+        label("资源 ID", 77.);
+        let resource = NSTextField::textFieldWithString(&ns(&cfg.resource_id), mtm);
+        resource.setFrame(rect(101., 77., 280., 24.));
+        view.addSubview(&resource);
+        label("App ID", 42.);
+        let app_id = NSTextField::textFieldWithString(ns_string!(""), mtm);
+        app_id.setFrame(rect(101., 42., 280., 24.));
+        app_id.setPlaceholderString(Some(ns_string!("新版 API Key 请留空")));
+        view.addSubview(&app_id);
+        label("密钥", 7.);
+        let secret = NSSecureTextField::initWithFrame(
+            NSSecureTextField::alloc(mtm),
+            rect(101., 7., 280., 24.),
+        );
+        secret.setPlaceholderString(Some(ns_string!("API Key 或 Access Token")));
+        view.addSubview(&secret);
+        Self {
+            view,
+            backend,
+            output,
+            resource,
+            app_id,
+            secret,
+        }
+    }
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let direct = self.backend.indexOfSelectedItem() == 0;
+        let output = match self.output.indexOfSelectedItem() {
+            1 => "paste",
+            2 => "copy",
+            _ => "unicode",
+        };
+        let values = [
+            ("backend", Value::from(if direct { "asr" } else { "ime" })),
+            ("output", output.into()),
+            (
+                "resource_id",
+                self.resource.stringValue().to_string().trim().into(),
+            ),
+        ];
+        let keys = Keys {
+            app_id: self.app_id.stringValue().to_string().trim().to_owned(),
+            secret: self.secret.stringValue().to_string().trim().to_owned(),
+        };
+        let replace = direct && (!keys.app_id.is_empty() || !keys.secret.is_empty());
+        if replace && !keys.valid() {
+            return Err(
+                "请填写有效的密钥。使用旧版凭据时需同时填写 App ID 和 Access Token。".into(),
+            );
+        }
+        config::update_with(path, &values, || {
+            if replace {
+                credentials::save(&keys)
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(())
+    }
+}
+
+pub fn recognition(mtm: MainThreadMarker, cfg: &Config, path: &Path) -> Option<Result<(), String>> {
+    let alert = dialog(
+        mtm,
+        "语音识别设置",
+        "直连会将录音和热词发送到火山引擎，可能产生费用。使用已开通的资源 ID 和 API Key，或旧版 App ID 与 Access Token。凭据保存在钥匙串，两项留空保留原值。\n\n兼容模式仅需安装并启用豆包输入法。",
+    );
+    let form = RecognitionForm::new(mtm, cfg);
+    alert.setAccessoryView(Some(&form.view));
+    alert.addButtonWithTitle(ns_string!("保存"));
+    alert.addButtonWithTitle(ns_string!("取消"));
+    alert.addButtonWithTitle(ns_string!("移除凭据…"));
+    match alert.runModal() - NSAlertFirstButtonReturn {
+        0 => Some(form.save(path)),
+        2 => {
+            let confirm = dialog(
+                mtm,
+                "移除识别凭据？",
+                "这会从本机钥匙串中删除听键保存的凭据。直连模式需要重新填写密钥。",
+            );
+            confirm.addButtonWithTitle(ns_string!("取消"));
+            confirm.addButtonWithTitle(ns_string!("移除"));
+            (confirm.runModal() == NSAlertFirstButtonReturn + 1).then(credentials::clear)
+        }
+        _ => None,
+    }
+}
+
+pub fn check_form(mtm: MainThreadMarker, cfg: &Config) -> bool {
+    let form = RecognitionForm::new(mtm, cfg);
+    form.backend.indexOfSelectedItem() == 0
+        && form.output.indexOfSelectedItem() == 0
+        && form.resource.stringValue().to_string() == cfg.resource_id
+        && form.secret.stringValue().is_empty()
+}
 pub fn shortcuts(mtm: MainThreadMarker, cfg: &Config) -> Option<Vec<(&'static str, Value)>> {
     let alert = dialog(
         mtm,
         "快捷键设置",
-        "用 + 连接按键，例如 RightCommand+Space。豆包语音键须和豆包设置一致。使用全局唤起前，请先在豆包开启该功能。",
+        "用 + 连接按键，例如 RightCommand+Space。豆包语音键和唤起方式只在输入法兼容模式生效。",
     );
     let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 326., 140.));
     let label = |title: &str, y| {
@@ -190,6 +363,8 @@ pub fn shortcuts(mtm: MainThreadMarker, cfg: &Config) -> Option<Vec<(&'static st
         38.,
     );
     let hands = choice("双击免按", ["关闭", "开启"], cfg.hands_free, 3.);
+    voice.setEnabled(cfg.backend == Backend::Ime);
+    mode.setEnabled(cfg.backend == Backend::Ime);
     alert.setAccessoryView(Some(&view));
     alert.addButtonWithTitle(ns_string!("保存"));
     alert.addButtonWithTitle(ns_string!("取消"));

@@ -1,15 +1,18 @@
+pub mod audio;
 mod cf;
+pub mod credentials;
+mod dictation;
 mod input_source;
 mod keyboard;
 mod permissions;
 pub use cf::Timer;
 pub use input_source::{Inputs, Observer};
-pub use keyboard::{Filter, Sender, Tap, physical};
-pub use permissions::Permissions;
+pub use keyboard::{Filter, Sender, Tap, hold_evidence, physical};
+pub use permissions::{Permission, Permissions};
 
 use objc2_service_management::{SMAppService, SMAppServiceStatus as Status};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tingkey::{hotkey::Hotkey, state_machine::Bridge, voice::Target};
+use tingkey::{asr::Keys, config::Config, hotkey::Hotkey, state_machine::Bridge, voice::Target};
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -30,11 +33,26 @@ pub fn exiting() -> bool {
 }
 
 pub struct System {
+    pub keys: Option<Keys>,
+    pub job: Option<dictation::Job>,
     pub inputs: Inputs,
     pub sender: Sender,
     pub voice: Hotkey,
 }
 impl Bridge for System {
+    fn record(&mut self, cfg: &Config) -> Result<(), &'static str> {
+        let keys = self.keys.clone().ok_or("请先设置语音识别密钥")?;
+        self.job = Some(dictation::Job::begin(cfg, keys)?);
+        Ok(())
+    }
+    fn end_recording(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.stop();
+        }
+    }
+    fn cancel_recording(&mut self) {
+        self.job = None;
+    }
     fn current(&self) -> Option<String> {
         self.inputs.current()
     }

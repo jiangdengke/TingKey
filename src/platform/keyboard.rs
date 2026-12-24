@@ -2,9 +2,13 @@ use super::{
     cf::{CFRunLoopGetMain, NIL, Owned, Ref, kCFRunLoopCommonModes},
     permissions::Permissions,
 };
-use tingkey::hotkey::{Hotkey, modifier_flags, resolve_modifier_flags};
+use tingkey::hotkey::{
+    HoldEvidence, Hotkey, changed_modifier_flags, modifier_flags, resolve_modifier_flags,
+};
 
 const SESSION: u32 = 1;
+const HID_STATE: i32 = 1;
+const COMBINED_STATE: i32 = 0;
 const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
@@ -31,9 +35,11 @@ unsafe extern "C" {
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventSourceKeyState(state: i32, code: u16) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventSourceCreate(state: i32) -> Ref;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: Ref, seconds: f64);
     fn CGEventCreateKeyboardEvent(source: Ref, code: u16, down: bool) -> Ref;
+    fn CGEventKeyboardSetUnicodeString(event: Ref, length: usize, text: *const u16);
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventSetType(event: Ref, kind: u32);
@@ -51,7 +57,26 @@ unsafe extern "C" {
 }
 
 pub fn physical(code: u16) -> bool {
-    unsafe { CGEventSourceKeyState(1, code) }
+    unsafe { CGEventSourceKeyState(HID_STATE, code) }
+}
+
+pub fn hold_evidence(binding: &Hotkey) -> HoldEvidence {
+    unsafe {
+        let hid = CGEventSourceFlagsState(HID_STATE);
+        let session = CGEventSourceFlagsState(COMBINED_STATE);
+        binding.hold_evidence(hid, session, |code| {
+            physical(code) || CGEventSourceKeyState(COMBINED_STATE, code)
+        })
+    }
+}
+
+pub(super) fn modifiers_down() -> bool {
+    const MODIFIER_FAMILIES: u64 = 0x001e_0000;
+    unsafe {
+        (CGEventSourceFlagsState(HID_STATE) | CGEventSourceFlagsState(COMBINED_STATE))
+            & MODIFIER_FAMILIES
+            != 0
+    }
 }
 
 pub enum Filter {
@@ -73,7 +98,7 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
             return event;
         }
         let code = CGEventGetIntegerValueField(event, KEY_CODE) as u16;
-        let flags = resolve_modifier_flags(CGEventGetFlags(event), physical);
+        let mut flags = resolve_modifier_flags(CGEventGetFlags(event), physical);
         let down = match kind {
             KEY_DOWN => true,
             KEY_UP => false,
@@ -82,6 +107,7 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 if mask == 0 {
                     return event;
                 }
+                flags = changed_modifier_flags(code, flags);
                 // Test the device bit even when the other side remains down.
                 flags & mask == mask
             }
@@ -200,9 +226,80 @@ fn post(events: &[Owned]) {
     }
 }
 
+pub(super) fn paste() -> Result<(), &'static str> {
+    let chord: Hotkey = "LeftCommand+V".parse().map_err(|_| "粘贴键配置错误")?;
+    let (down, up) = events(&chord).ok_or("无法构造粘贴事件")?;
+    post(&down);
+    post(&up);
+    Ok(())
+}
+
+// Keep each Unicode event small without splitting a UTF-16 surrogate pair.
+fn unicode_events(text: &str) -> Option<Vec<Owned>> {
+    unsafe {
+        let source = Owned::take(CGEventSourceCreate(-1))?;
+        CGEventSourceSetLocalEventsSuppressionInterval(source.raw(), 0.);
+        let mut events = Vec::new();
+        let mut chars = text.chars().peekable();
+        while chars.peek().is_some() {
+            let mut buf = [0u16; 20];
+            let mut n = 0;
+            for ch in chars.by_ref().take(10) {
+                n += ch.encode_utf16(&mut buf[n..]).len();
+            }
+            for down in [true, false] {
+                let event = Owned::take(CGEventCreateKeyboardEvent(source.raw(), 0, down))?;
+                CGEventSetFlags(event.raw(), 0);
+                CGEventSetIntegerValueField(event.raw(), USER_DATA, TAG);
+                CGEventKeyboardSetUnicodeString(event.raw(), n, buf.as_ptr());
+                events.push(event);
+            }
+        }
+        Some(events)
+    }
+}
+
+pub(super) fn type_text(text: &str) -> Result<(), &'static str> {
+    let events = unicode_events(text).ok_or("无法构造文字输入事件")?;
+    post(&events);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unicode_events_round_trip_without_posting() {
+        unsafe extern "C" {
+            fn CGEventKeyboardGetUnicodeString(
+                event: Ref,
+                max: usize,
+                length: *mut usize,
+                chars: *mut u16,
+            );
+        }
+        let text = "TingKey听键🎙测试𠮷🎛️✨";
+        let events = unicode_events(text).unwrap();
+        let mut recovered = String::new();
+        for pair in events.chunks_exact(2) {
+            unsafe {
+                assert_eq!(CGEventGetType(pair[0].raw()), KEY_DOWN);
+                assert_eq!(CGEventGetType(pair[1].raw()), KEY_UP);
+                assert_eq!(CGEventGetIntegerValueField(pair[0].raw(), USER_DATA), TAG);
+                let mut chars = [0u16; 20];
+                let mut n = 0;
+                CGEventKeyboardGetUnicodeString(
+                    pair[0].raw(),
+                    chars.len(),
+                    &mut n,
+                    chars.as_mut_ptr(),
+                );
+                recovered.push_str(&String::from_utf16(&chars[..n]).unwrap());
+            }
+        }
+        assert_eq!(recovered, text);
+        assert!("LeftCommand+V".parse::<Hotkey>().is_ok());
+    }
     #[test]
     fn cg_events_have_marker_types_and_flags_without_posting() {
         let key: Hotkey = "RightControl+Space".parse().unwrap();

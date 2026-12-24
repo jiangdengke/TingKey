@@ -16,18 +16,49 @@ unzip -tq dist/TingKey-source.zip
 
 # Verify the actual download, including the executable bit and resource seal.
 verify="$(mktemp -d "$PWD/target/verify.XXXXXXXX")"
-trap 'rm -rf "$verify"' EXIT
+mount="$verify/volume"
+mounted=0
+cleanup_verification() {
+  if [[ "$mounted" == 1 ]]; then
+    hdiutil detach -quiet "$mount" || return
+  fi
+  rm -rf "$verify"
+}
+trap cleanup_verification EXIT
+hdiutil verify -quiet dist/TingKey.dmg
+mkdir "$mount"
+hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mount" dist/TingKey.dmg
+mounted=1
+test -f "$mount/.tingkey-installer"
+test "$(readlink "$mount/Applications")" = /Applications
+cmp resources/Install.zh-Hans.txt "$mount/安装说明.txt"
+ditto "$mount/TingKey.app" "$verify/Applications/TingKey.app"
+hdiutil detach -quiet "$mount"
+mounted=0
+installed="$verify/Applications/TingKey.app"
+codesign --verify --deep --strict --verbose=2 "$installed"
+test -x "$installed/Contents/MacOS/TingKey"
 ditto -x -k dist/TingKey.zip "$verify"
 ditto -x -k dist/TingKey-source.zip "$verify"
 app="$verify/TingKey.app"
+diff -qr "$app/Contents" "$installed/Contents"
+cmp config.example.toml "$app/Contents/Resources/config.example.toml"
+cmp config.example.toml "$verify/TingKey/config.example.toml"
 test -x "$app/Contents/MacOS/TingKey"
 codesign --verify --deep --strict --verbose=2 "$app"
 plutil -lint "$app/Contents/Info.plist"
+plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist" >/dev/null
+codesign -d --entitlements - --xml "$app" > "$verify/entitlements.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$verify/entitlements.plist")" = true
+cmp resources/TingKey.entitlements "$verify/TingKey/resources/TingKey.entitlements"
+cmp src/asr.rs "$verify/TingKey/src/asr.rs"
+cmp src/setup.rs "$verify/TingKey/src/setup.rs"
+cmp src/platform/audio.rs "$verify/TingKey/src/platform/audio.rs"
 cmp .github/workflows/macos.yml "$verify/TingKey/.github/workflows/macos.yml"
 cmp Cargo.lock "$verify/TingKey/Cargo.lock"
 if [[ "$mode" == ci ]]; then
   # GitHub-hosted builds do not require an interactive desktop or TCC grants.
   lipo "$app/Contents/MacOS/TingKey" -verify_arch arm64
 else
-  "$app/Contents/MacOS/TingKey" --smoke-test
+  "$installed/Contents/MacOS/TingKey" --smoke-test
 fi

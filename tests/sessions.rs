@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use tingkey::{
-    config::Config,
+    config::{Backend, Config},
     hotkey::Signal::{self, *},
     state_machine::{
         Bridge, Machine,
@@ -19,8 +19,22 @@ struct Fake {
     reject: bool,
     unavailable: bool,
     delayed_restore: bool,
+    audio: Vec<&'static str>,
 }
 impl Bridge for Fake {
+    fn record(&mut self, _: &Config) -> Result<(), &'static str> {
+        if self.unavailable {
+            return Err("mic unavailable");
+        }
+        self.audio.push("start");
+        Ok(())
+    }
+    fn end_recording(&mut self) {
+        self.audio.push("stop");
+    }
+    fn cancel_recording(&mut self) {
+        self.audio.push("cancel");
+    }
     fn current(&self) -> Option<String> {
         Some(self.id.borrow().clone())
     }
@@ -71,7 +85,10 @@ impl Rig {
         Self {
             m: Machine::default(),
             io,
-            c: Config::default(),
+            c: Config {
+                backend: Backend::Ime,
+                ..Config::default()
+            },
             t: 0,
         }
     }
@@ -411,4 +428,135 @@ fn changing_source_while_switching_aborts_before_voice() {
     r.phase(Idle);
     r.selections(&["voice"]);
     assert!(r.io.edges.is_empty());
+}
+
+impl Rig {
+    fn direct() -> Self {
+        let mut r = Self::new();
+        r.c = Config::default();
+        r.io.missing = true;
+        r
+    }
+}
+
+#[test]
+fn direct_does_not_require_input_method_or_synthetic_key() {
+    let mut r = Rig::direct();
+    assert_eq!(r.c.backend, Backend::Asr);
+    r.hold();
+    r.phase(Recording);
+    assert!(r.m.needs_hold());
+    r.change("user-choice");
+    r.send(Release);
+    r.phase(Tail);
+    r.advance(r.c.stop_delay_ms - 1);
+    assert_eq!(r.io.audio, ["start"]);
+    r.advance(1);
+    r.phase(Transcribing);
+    r.tap();
+    r.phase(Transcribing);
+    r.m.asr_done(Ok(()));
+    r.phase(Idle);
+    assert_eq!(r.io.audio, ["start", "stop"]);
+    r.selections(&[]);
+    assert!(r.io.edges.is_empty());
+    assert_eq!(r.io.id.borrow().as_str(), "user-choice");
+}
+
+#[test]
+fn direct_escape_kills_job_and_ignores_late_response() {
+    for phase in [Recording, Tail, Transcribing] {
+        let mut r = Rig::direct();
+        r.hold();
+        if phase != Recording {
+            r.send(Release);
+        }
+        if phase == Transcribing {
+            r.advance(r.c.stop_delay_ms);
+        }
+        r.phase(phase);
+        r.send(Escape);
+        r.phase(Idle);
+        assert_eq!(r.io.audio.last(), Some(&"cancel"));
+        r.m.asr_done(Err("late"));
+        r.advance(500_000);
+        r.phase(Idle);
+        assert!(r.m.error.is_none());
+        r.selections(&[]);
+    }
+}
+
+#[test]
+fn direct_double_tap_and_automatic_limits() {
+    let mut r = Rig::direct();
+    r.tap();
+    r.tap();
+    r.phase(Recording);
+    assert!(r.m.latched());
+    assert!(!r.m.needs_hold());
+    r.send(Press);
+    r.send(Release);
+    r.advance(r.c.stop_delay_ms);
+    r.phase(Transcribing);
+    r.advance(45_000);
+    assert!(r.m.error.is_some());
+    r.phase(Idle);
+    assert!(!r.m.latched());
+    r.hold();
+    assert!(r.m.error.is_none());
+    r.advance(300_000);
+    r.phase(Transcribing);
+    r.m.asr_done(Ok(()));
+    assert_eq!(r.io.audio, ["start", "stop", "cancel", "start", "stop"]);
+}
+
+#[test]
+fn direct_shortcuts_early_releases_and_device_errors() {
+    let mut r = Rig::direct();
+    r.tap();
+    r.advance(r.c.double_click_ms + 1);
+    r.send(Press);
+    r.send(Other);
+    r.send(Release);
+    r.advance(1000);
+    assert!(r.io.audio.is_empty());
+    r.io.unavailable = true;
+    r.hold();
+    r.phase(Idle);
+    assert_eq!(r.m.error, Some("mic unavailable"));
+    r.io.unavailable = false;
+    r.hold();
+    r.send(Other);
+    r.phase(Idle);
+    r.hold();
+    r.m.interrupt(&mut r.io);
+    r.phase(Idle);
+    assert_eq!(r.io.audio, ["start", "cancel", "start", "cancel"]);
+}
+
+#[test]
+fn right_command_flags_only_crosses_threshold_and_releases_once() {
+    use tingkey::hotkey::{HoldGuard, Matcher, changed_modifier_flags, modifier_flags};
+    for live_flags in [modifier_flags(54), 1 << 20, 0] {
+        let mut r = Rig::direct();
+        let (binding, _) = r.c.bindings().unwrap();
+        let mut matcher = Matcher::default();
+        let mut guard = HoldGuard::default();
+        let flags = changed_modifier_flags(54, 1 << 20);
+        let press = matcher.process(&binding, 54, true, flags, false);
+        r.send(press.signal.unwrap());
+        r.advance(259);
+        r.phase(Armed);
+        let evidence = binding.hold_evidence(live_flags, 0, |_| false);
+        assert!(guard.still_held(matcher.active(), evidence));
+        r.advance(1);
+        r.phase(Recording);
+        r.advance(1500);
+        let release = matcher.process(&binding, 54, false, 0, false);
+        assert!(!guard.still_held(matcher.active(), evidence));
+        r.send(release.signal.unwrap());
+        r.advance(r.c.stop_delay_ms);
+        r.phase(Transcribing);
+        assert_eq!(r.io.audio, ["start", "stop"]);
+    }
 }

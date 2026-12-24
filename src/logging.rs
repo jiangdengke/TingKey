@@ -24,6 +24,11 @@ impl Log {
             .with_writer(Mutex::new(file));
         tracing_subscriber::registry()
             .with(filter)
+            // Do not enable transport, WebSocket or system-library diagnostics,
+            // even if the user selects trace for TingKey's own transitions.
+            .with(tracing_subscriber::filter::filter_fn(|meta| {
+                meta.target().split("::").next() == Some("tingkey")
+            }))
             .with(output)
             .try_init()
             .map_err(io::Error::other)?;

@@ -1,13 +1,16 @@
 //! All time values are monotonic milliseconds. Exactly one phase owns a deadline.
 //! A stale timer always consults the current deadline before doing any work.
 use crate::{
-    config::Config,
+    config::{Backend, Config},
     hotkey::Signal,
     voice::{Activation, Strategy, Target},
 };
 use tracing::{debug, warn};
 
 pub trait Bridge {
+    fn record(&mut self, cfg: &Config) -> Result<(), &'static str>;
+    fn end_recording(&mut self);
+    fn cancel_recording(&mut self);
     fn current(&self) -> Option<String>;
     fn target(&self, current: &str, requested: &str) -> Result<Target, &'static str>;
     fn select(&self, id: &str) -> bool;
@@ -21,6 +24,9 @@ pub enum Phase {
     #[default]
     Idle,
     Armed,
+    Recording,
+    Tail,
+    Transcribing,
     Switching,
     CancellingSwitch,
     Settling,
@@ -44,6 +50,7 @@ struct Session {
 
 #[derive(Default)]
 pub struct Machine {
+    hands_free: bool,
     phase: Phase,
     due: Option<u64>,
     first_up: Option<u64>,
@@ -59,13 +66,28 @@ impl Machine {
         self.due
     }
     pub fn latched(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.latched)
+        self.hands_free || self.session.as_ref().is_some_and(|s| s.latched)
+    }
+    pub fn streaming(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Recording | Phase::Tail | Phase::Transcribing
+        )
+    }
+    pub fn asr_done(&mut self, result: Result<(), &'static str>) {
+        if self.streaming() {
+            match result {
+                Ok(()) => self.clear(),
+                Err(message) => self.fail(message),
+            }
+        }
     }
     pub fn needs_hold(&self) -> bool {
         !self.latched()
             && matches!(
                 self.phase,
                 Phase::Armed
+                    | Phase::Recording
                     | Phase::Switching
                     | Phase::Settling
                     | Phase::Warmup
@@ -87,6 +109,7 @@ impl Machine {
         self.due = due;
     }
     fn clear(&mut self) {
+        self.hands_free = false;
         self.session = None;
         self.first_up = None;
         self.enter(Phase::Idle, None);
@@ -123,6 +146,11 @@ impl Machine {
                 }
             }
             (Phase::Idle | Phase::Armed, Escape | Other) => self.clear(),
+            (Phase::Recording | Phase::Tail | Phase::Transcribing, Escape) => {
+                io.cancel_recording();
+                self.clear();
+            }
+            (Phase::Tail | Phase::Transcribing, _) => {}
             (
                 Phase::Committing | Phase::CancellingSwitch | Phase::StoppingTap | Phase::Restoring,
                 _,
@@ -130,12 +158,26 @@ impl Machine {
             (_, Release) if self.latched() => {}
             (_, Press) if !self.latched() => {}
             (_, Other) if self.latched() => {}
+            (Phase::Recording, Other) => {
+                io.cancel_recording();
+                self.clear();
+            }
+            (Phase::Recording, _) => self.enter(Phase::Tail, Some(now + cfg.stop_delay_ms)),
             (_, signal) => self.stop(signal == Escape, now, cfg, io),
         }
     }
 
     fn start(&mut self, latched: bool, now: u64, cfg: &Config, io: &mut impl Bridge) {
         self.first_up = None;
+        if cfg.backend == Backend::Asr {
+            return match io.record(cfg) {
+                Ok(()) => {
+                    self.hands_free = latched;
+                    self.enter(Phase::Recording, Some(now + 300_000));
+                }
+                Err(error) => self.fail(error),
+            };
+        }
         let Some(previous) = io.current() else {
             return self.fail("无法读取当前输入法");
         };
@@ -261,6 +303,14 @@ impl Machine {
         match self.phase {
             Phase::Idle => self.first_up = None,
             Phase::Armed => self.start(false, now, cfg, io),
+            Phase::Recording | Phase::Tail => {
+                io.end_recording();
+                self.enter(Phase::Transcribing, Some(now + 45_000));
+            }
+            Phase::Transcribing => {
+                io.cancel_recording();
+                self.fail("识别超时，请检查网络后重试");
+            }
             Phase::Switching => {
                 self.source_changed(now, cfg, io);
                 if self.phase == Phase::Switching {
@@ -319,6 +369,11 @@ impl Machine {
 
     /// Pause, sleep, event-tap failure and termination do not leave held keys.
     pub fn interrupt(&mut self, io: &mut impl Bridge) {
+        if self.streaming() {
+            io.cancel_recording();
+            self.clear();
+            return;
+        }
         self.finish(io, None);
     }
 }

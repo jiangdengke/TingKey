@@ -13,7 +13,10 @@ fn template_and_partial_config() {
     assert_eq!(Config::parse("settle_ms = 0").unwrap().settle_ms, 0);
     for bad in [
         "hold_threshold_ms=0",
-        "voice_hotkey='RightCommand'",
+        "backend='ime'\nvoice_hotkey='RightCommand'",
+        "resource_id='invalid header'",
+        "stop_delay_ms=5000",
+        "output='unrecognised'",
         "trigger_hotkey='Q'",
         "trigger_hotkey='Command'",
         "launch_at_logon=true",
@@ -24,6 +27,26 @@ fn template_and_partial_config() {
         assert!(Config::parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn streaming_asr_defaults_to_v2_duration_and_respects_explicit_resources() {
+    let expected = "volc.seedasr.sauc.duration";
+    assert_eq!(Config::default().resource_id, expected);
+    assert_eq!(
+        Config::parse(config::DEFAULT_TOML).unwrap().resource_id,
+        expected
+    );
+    assert_eq!(
+        Config::parse("backend = 'asr'").unwrap().resource_id,
+        expected
+    );
+
+    for id in ["volc.bigasr.sauc.duration", "volc.seedasr.sauc.concurrent"] {
+        let config = Config::parse(&format!("resource_id = '{id}'")).unwrap();
+        assert_eq!(config.resource_id, id);
+    }
+}
+
 #[test]
 fn menu_edit_preserves_comments_and_prevents_invalid_write() {
     let dir = std::env::temp_dir().join(format!("tingkey-config-test-{}", std::process::id()));
@@ -31,8 +54,23 @@ fn menu_edit_preserves_comments_and_prevents_invalid_write() {
     config::ensure_file(&path).unwrap();
     config::update(&path, &[("voice_hotkey", "RightOption".into())]).unwrap();
     config::ensure_file(&path).unwrap();
-    assert!(config::update(&path, &[("voice_hotkey", "RightCommand".into())]).is_err());
+    assert!(
+        config::update(
+            &path,
+            &[
+                ("backend", "ime".into()),
+                ("voice_hotkey", "RightCommand".into())
+            ]
+        )
+        .is_err()
+    );
     assert_eq!(Config::read(&path).unwrap().voice_hotkey, "RightOption");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let failure = config::update_with(&path, &[("output", "paste".into())], || {
+        Err("Keychain unavailable".into())
+    });
+    assert!(failure.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     assert!(std::fs::read_to_string(&path).unwrap().contains("须与豆包"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -195,4 +233,76 @@ fn stale_side_bits_do_not_block_a_real_chord_or_fake_a_press() {
         Some(Signal::Press)
     );
     assert_eq!(resolve_modifier_flags(0x10, |_| true), 0);
+}
+
+#[test]
+fn direct_settings_do_not_store_credentials_or_accept_header_injection() {
+    use tingkey::config::{Backend, Output};
+    let cfg =
+        Config::parse("hotwords=['听键','Rust']\noutput='paste'\nvoice_hotkey='RightCommand'")
+            .unwrap();
+    assert_eq!(cfg.backend, Backend::Asr);
+    assert_eq!(cfg.output, Output::Paste);
+    assert_eq!(cfg.hotwords, ["听键", "Rust"]);
+    for invalid in [
+        "api_key='example'",
+        "access_token='example'",
+        "secret='example'",
+        "hotwords=[' ']",
+        "resource_id=\"id\\nunknown\"",
+    ] {
+        assert!(Config::parse(invalid).is_err());
+    }
+    assert!(Config::parse(&format!("hotwords=['{}']", "a".repeat(129))).is_err());
+}
+
+#[test]
+fn modifier_flags_can_confirm_hold_even_when_key_table_reports_up() {
+    for (family, left, right) in [
+        ("Command", 55, 54),
+        ("Shift", 56, 60),
+        ("Control", 59, 62),
+        ("Option", 58, 61),
+    ] {
+        let binding: Hotkey = format!("Right{family}").parse().unwrap();
+        let flag = modifier_flags(right);
+        let generic = flag & !0xffff;
+        assert_eq!(changed_modifier_flags(right, generic), flag);
+        assert_eq!(
+            changed_modifier_flags(right, modifier_flags(left)),
+            modifier_flags(left)
+        );
+        assert_eq!(changed_modifier_flags(right, 0), 0);
+        for (hid, session) in [(flag, 0), (0, flag), (generic, 0), (0, generic)] {
+            assert_eq!(
+                binding.hold_evidence(hid, session, |_| false),
+                HoldEvidence::Held
+            );
+        }
+        assert_eq!(
+            binding.hold_evidence(modifier_flags(left), 0, |_| false),
+            HoldEvidence::Released
+        );
+        assert!(!modifier_still_down(right, flag & 0xffff));
+    }
+}
+
+#[test]
+fn a_lost_release_after_a_confirmed_hold_still_stops_it() {
+    let mut guard = HoldGuard::default();
+    assert!(!guard.still_held(false, HoldEvidence::Held));
+    assert!(guard.still_held(true, HoldEvidence::Held));
+    assert!(!guard.still_held(true, HoldEvidence::Unreported));
+    guard.reset();
+    assert!(guard.still_held(true, HoldEvidence::Unreported));
+    assert!(!guard.still_held(false, HoldEvidence::Unreported));
+    let combo: Hotkey = "RightCommand+Space".parse().unwrap();
+    assert_eq!(
+        combo.hold_evidence(modifier_flags(54), 0, |key| key == 49),
+        HoldEvidence::Held
+    );
+    assert_eq!(
+        combo.hold_evidence(modifier_flags(54), 0, |_| false),
+        HoldEvidence::Released
+    );
 }

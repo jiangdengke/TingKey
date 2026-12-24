@@ -1,11 +1,15 @@
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod feedback;
+#[cfg(target_os = "macos")]
 mod logging;
 #[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
 mod platform;
+#[cfg(target_os = "macos")]
+mod setup;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
@@ -28,20 +32,32 @@ fn main() -> std::process::ExitCode {
     }
     if args.iter().any(|arg| arg == "--diagnose") {
         objc2::rc::autoreleasepool(|_| {
-            let inputs = platform::Inputs::new(mtm, paths.home);
             let cfg = tingkey::config::Config::read(&paths.config);
             println!(
-                "TingKey {}\n{}\n当前输入源 {}\n配置 {}\n{}",
+                "TingKey {} · 配置 {}",
                 env!("CARGO_PKG_VERSION"),
-                platform::Permissions::check().report(),
-                inputs.current().as_deref().unwrap_or("未知"),
                 if cfg.is_ok() {
                     "有效"
                 } else {
-                    "文件未生成或格式错误"
-                },
-                inputs.diagnosis(&cfg.unwrap_or_default())
+                    "文件未生成或格式错误，以下按默认值诊断"
+                }
             );
+            let cfg = cfg.unwrap_or_default();
+            let asr = cfg.backend == tingkey::config::Backend::Asr;
+            println!("{}", platform::Permissions::check().report(asr));
+            if asr {
+                println!(
+                    "火山引擎流式识别 · {} · {:?}\n无需安装豆包输入法。诊断不读取钥匙串、不录音、不联网。",
+                    cfg.resource_id, cfg.output
+                );
+            } else {
+                let inputs = platform::Inputs::new(mtm, paths.home);
+                println!(
+                    "当前输入源 {}\n{}",
+                    inputs.current().as_deref().unwrap_or("未知"),
+                    inputs.diagnosis(&cfg)
+                );
+            }
         });
         return std::process::ExitCode::SUCCESS;
     }

@@ -56,6 +56,59 @@ pub fn resolve_modifier_flags(mut flags: u64, mut held: impl FnMut(u16) -> bool)
     flags
 }
 
+/// A flagsChanged event identifies which physical modifier changed even if
+/// the event carries just its family. Never infer a side on an ordinary key.
+pub fn changed_modifier_flags(code: u16, flags: u64) -> u64 {
+    let mask = modifier_flags(code);
+    let family = mask & !0xffff;
+    if family != 0 && flags & family != 0 && !MODS.iter().any(|m| m.3 == family && flags & m.2 != 0)
+    {
+        flags | mask
+    } else {
+        flags
+    }
+}
+
+/// A hold is already bound to an exact left/right down event. A family-only
+/// snapshot can corroborate that hold, but can never start a new one.
+pub fn modifier_still_down(code: u16, flags: u64) -> bool {
+    let mask = modifier_flags(code);
+    mask != 0 && changed_modifier_flags(code, flags) & mask == mask
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoldEvidence {
+    Held,
+    Released,
+    Unreported,
+}
+
+/// Some keyboards expose modifier edges without a corresponding key-state
+/// entry. Use the event stream until a live snapshot has confirmed a press.
+/// Once confirmed, a later missing state still catches a lost release.
+#[derive(Default)]
+pub struct HoldGuard {
+    confirmed: bool,
+}
+impl HoldGuard {
+    pub fn reset(&mut self) {
+        self.confirmed = false;
+    }
+    pub fn still_held(&mut self, active: bool, evidence: HoldEvidence) -> bool {
+        if !active {
+            return false;
+        }
+        match evidence {
+            HoldEvidence::Held => {
+                self.confirmed = true;
+                true
+            }
+            HoldEvidence::Released => false,
+            HoldEvidence::Unreported => !self.confirmed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     keys: Vec<u16>,
@@ -101,6 +154,34 @@ impl FromStr for Hotkey {
 }
 
 impl Hotkey {
+    pub fn hold_evidence(
+        &self,
+        hid: u64,
+        session: u64,
+        mut key_down: impl FnMut(u16) -> bool,
+    ) -> HoldEvidence {
+        let mut evidence = HoldEvidence::Held;
+        for &code in &self.keys {
+            let mask = modifier_flags(code);
+            if mask == 0 {
+                if !key_down(code) {
+                    return HoldEvidence::Released;
+                }
+                continue;
+            }
+            if modifier_still_down(code, hid) || modifier_still_down(code, session) {
+                continue;
+            }
+            // An explicit opposite side cannot stand in for this key.
+            if (hid | session) & (mask & !0xffff) != 0 {
+                return HoldEvidence::Released;
+            }
+            if !key_down(code) {
+                evidence = HoldEvidence::Unreported;
+            }
+        }
+        evidence
+    }
     pub fn keys(&self) -> &[u16] {
         &self.keys
     }
@@ -145,6 +226,9 @@ pub struct Matcher {
     captured: Option<u16>,
 }
 impl Matcher {
+    pub fn active(&self) -> bool {
+        self.active
+    }
     pub fn reset(&mut self) {
         self.active = false;
     }

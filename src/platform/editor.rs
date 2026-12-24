@@ -27,6 +27,13 @@ unsafe extern "C" {
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(element: Ref, key: Ref, value: *mut Ref) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: Ref,
+        key: Ref,
+        index: isize,
+        max: isize,
+        values: *mut Ref,
+    ) -> i32;
     fn AXUIElementIsAttributeSettable(element: Ref, key: Ref, settable: *mut u8) -> i32;
     fn AXUIElementSetAttributeValue(element: Ref, key: Ref, value: Ref) -> i32;
     fn AXUIElementCopyParameterizedAttributeNames(element: Ref, names: *mut Ref) -> i32;
@@ -47,6 +54,8 @@ unsafe extern "C" {
     fn CFNumberGetValue(number: Ref, kind: i32, out: *mut isize) -> u8;
     fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+    fn CFRetain(value: Ref) -> Ref;
     fn CFArrayContainsValue(array: Ref, range: CFRange, item: Ref) -> u8;
 }
 
@@ -67,6 +76,56 @@ fn attr(element: &Owned, key: &NSString) -> Result<Owned, i32> {
 }
 fn equals(value: &Owned, s: &NSString) -> bool {
     unsafe { CFEqual(value.raw(), string(s)) != 0 }
+}
+
+// Inspect only the first child's role and geometry. In particular, do not
+// request the placeholder string, selected text or the editor's AXValue.
+fn first_child(element: &Owned) -> Option<Owned> {
+    let mut list = NIL;
+    unsafe {
+        if AXUIElementCopyAttributeValues(
+            element.raw(),
+            string(ns_string!("AXChildren")),
+            0,
+            1,
+            &mut list,
+        ) != 0
+        {
+            return None;
+        }
+        let list = Owned::take(list)?;
+        if CFGetTypeID(list.raw()) != CFArrayGetTypeID() || CFArrayGetCount(list.raw()) != 1 {
+            return None;
+        }
+        let child = CFArrayGetValueAtIndex(list.raw(), 0);
+        if child.is_null() || CFGetTypeID(child) != AXUIElementGetTypeID() {
+            return None;
+        }
+        // The Get result is borrowed from the array.
+        Owned::take(CFRetain(child))
+    }
+}
+
+fn has_hint_overlay(element: &Owned) -> Option<bool> {
+    let group = first_child(element)?;
+    if !equals(
+        &attr(&group, ns_string!("AXRole")).ok()?,
+        ns_string!("AXGroup"),
+    ) {
+        return Some(false);
+    }
+    // Hermes positions ::before over the whole empty editor. An ordinary
+    // text node, inline chip or line break does not have this structure.
+    let frame = attr(element, ns_string!("AXFrame")).ok()?;
+    let overlay = attr(&group, ns_string!("AXFrame")).ok()?;
+    if unsafe { CFEqual(frame.raw(), overlay.raw()) } == 0 {
+        return Some(false);
+    }
+    let label = first_child(&group)?;
+    Some(equals(
+        &attr(&label, ns_string!("AXRole")).ok()?,
+        ns_string!("AXStaticText"),
+    ))
 }
 fn ax_range(range: Range<usize>) -> Option<Owned> {
     let cf = CFRange {
@@ -244,6 +303,13 @@ pub fn probe_editor() -> Result<&'static str, &'static str> {
 impl Editor for Focus {
     fn asynchronous(&self) -> bool {
         self.insertion.get() != Insertion::Native
+    }
+    fn generated_hint(&self) -> Option<bool> {
+        if self.insertion.get() == Insertion::Chromium {
+            has_hint_overlay(&self.element)
+        } else {
+            Some(false)
+        }
     }
     fn position(&self) -> Option<Position> {
         let e = &self.element;

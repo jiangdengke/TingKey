@@ -142,7 +142,8 @@ fn rejected_correction_does_not_leave_the_draft_selected() {
 struct Delayed {
     field: Field,
     change: RefCell<Option<Change>>,
-    placeholder: bool,
+    // Chromium can include generated CSS text and a trailing <br> in AX.
+    empty_position: Option<(usize, usize)>,
 }
 enum Change {
     Select(Range<usize>),
@@ -153,7 +154,7 @@ impl Delayed {
         Self {
             field: Field::new(value, offset),
             change: RefCell::default(),
-            placeholder: value.is_empty(),
+            empty_position: value.is_empty().then_some((0, 1)),
         }
     }
     fn flush(&self) {
@@ -166,12 +167,26 @@ impl Delayed {
             }
         }
     }
+    fn settle(&self, draft: &mut Draft) {
+        // An edit can require a selection acknowledgement, then a write.
+        for _ in 0..2 {
+            if self.change.borrow().is_none() {
+                break;
+            }
+            self.flush();
+            draft.poll(self).unwrap();
+        }
+        assert!(!draft.waiting());
+    }
 }
 impl Editor for Delayed {
     fn position(&self) -> Option<Position> {
         let mut p = self.field.position()?;
-        if self.placeholder && p.characters == 0 {
-            p.characters = 1;
+        if p.characters == 0
+            && let Some((caret, count)) = self.empty_position
+        {
+            p.selection = caret..caret;
+            p.characters = count;
         }
         Some(p)
     }
@@ -183,7 +198,8 @@ impl Editor for Delayed {
         true
     }
     fn replace_selection(&self, expected: Range<usize>, text: &str) -> bool {
-        assert_eq!(self.field.position().unwrap().selection, expected);
+        assert_eq!(self.position().unwrap().selection, expected);
+        let expected = self.field.position().unwrap().selection;
         assert!(
             self.change
                 .replace(Some(Change::Text(expected, text.to_owned())))
@@ -194,6 +210,114 @@ impl Editor for Delayed {
     fn asynchronous(&self) -> bool {
         true
     }
+    fn generated_hint(&self) -> Option<bool> {
+        Some(
+            self.empty_position.is_some_and(|(caret, _)| caret > 0)
+                && self.field.value.borrow().is_empty(),
+        )
+    }
+}
+
+#[test]
+fn generated_hint_disappears_on_first_write_and_returns_on_escape() {
+    for geometry in [(9, 10), (9, 9), (3, 3)] {
+        let mut e = Delayed::new("", 0);
+        e.empty_position = Some(geometry);
+        let mut d = Draft::begin(&e).unwrap();
+        for text in ["听🎤", "听🎤测试", "听键测试。"] {
+            d.update(&e, text).unwrap();
+            e.settle(&mut d);
+            assert_eq!(e.field.text(), text);
+        }
+        d.cancel(&e).unwrap();
+        e.settle(&mut d);
+        assert_eq!(e.field.text(), "");
+        assert_eq!(*e.field.writes.borrow(), ["听🎤", "测试", "键测试。", ""]);
+    }
+}
+
+#[test]
+fn a_frame_containing_both_hint_and_write_is_not_a_stable_anchor() {
+    let mut e = Delayed::new("", 0);
+    e.empty_position = Some((2, 3));
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "听").unwrap();
+    e.flush();
+    // The renderer has inserted the text, but has not yet removed its
+    // generated ::before and trailing line break from the AX snapshot.
+    e.field.value.replace("提示听\n".encode_utf16().collect());
+    e.field.select(3..3);
+    d.poll(&e).unwrap();
+    assert!(d.waiting());
+    assert!(e.change.borrow().is_none());
+    e.field.value.replace("听".encode_utf16().collect());
+    e.field.select(1..1);
+    d.poll(&e).unwrap();
+    assert!(!d.waiting());
+    d.update(&e, "听键").unwrap();
+    e.settle(&mut d);
+    assert_eq!(*e.field.writes.borrow(), ["听", "键"]);
+}
+
+#[test]
+fn unchanged_existing_text_is_never_claimed_as_a_disappearing_hint() {
+    let e = Delayed::new("重复", 2);
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "重复").unwrap();
+    assert!(d.waiting());
+    e.settle(&mut d);
+    assert_eq!(e.field.text(), "重复重复");
+    d.cancel(&e).unwrap();
+    e.settle(&mut d);
+    assert_eq!(e.field.text(), "重复");
+}
+
+#[test]
+fn hint_removal_requires_exact_text_and_caret_and_does_not_retry() {
+    for (replacement, caret) in [("手改", 2), ("听键", 1)] {
+        let mut e = Delayed::new("", 0);
+        e.empty_position = Some((9, 10));
+        let mut d = Draft::begin(&e).unwrap();
+        d.update(&e, "听键").unwrap();
+        e.flush();
+        e.field.value.replace(replacement.encode_utf16().collect());
+        e.field.select(caret..caret);
+        d.poll(&e).unwrap();
+        assert!(d.waiting());
+        d.cancel(&e).unwrap();
+        assert!(e.change.borrow().is_none());
+        assert_eq!(e.field.text(), replacement);
+        assert_eq!(*e.field.writes.borrow(), ["听键"]);
+    }
+}
+
+#[test]
+fn only_the_first_write_can_displace_a_hint() {
+    let e = Delayed::new("原文", 2);
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "听").unwrap();
+    e.settle(&mut d);
+    d.update(&e, "听键").unwrap();
+    e.flush();
+    // Another edit removed the original prefix. A new matching suffix
+    // at offset zero does not give us ownership of this changed field.
+    e.field.value.borrow_mut().drain(..2);
+    e.field.select(2..2);
+    d.poll(&e).unwrap();
+    assert!(d.waiting());
+    assert!(e.change.borrow().is_none());
+}
+
+#[test]
+fn already_visible_write_is_confirmed_even_after_a_late_poll() {
+    let e = Delayed::new("", 0);
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "已输入").unwrap();
+    e.flush();
+    std::thread::sleep(std::time::Duration::from_millis(810));
+    d.poll(&e).unwrap();
+    assert!(!d.waiting());
+    assert_eq!(*e.field.writes.borrow(), ["已输入"]);
 }
 
 #[test]

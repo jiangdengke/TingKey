@@ -1,9 +1,12 @@
 //! The setup assistant stays open while macOS switches to System Settings.
 //! It displays preflight results. Authorization starts only on an explicit click.
+mod authorization;
 use crate::{
     menu,
     platform::{Permission, Permissions, audio::Access},
 };
+use authorization::Stage;
+pub use authorization::Visits;
 use objc2::{MainThreadOnly, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBitmapImageFileType, NSBox, NSBoxType, NSButton, NSColor,
@@ -23,6 +26,8 @@ pub const CHECK: isize = 24;
 pub const DONE: isize = 25;
 pub const HELP: isize = 26;
 pub const REVEAL: isize = 27;
+pub const RESTART: isize = 28;
+pub const LOCATE: isize = 29;
 pub const DOCS: &str = "https://docs.volcengine.com/docs/doubao-voice/large-model-streaming-automatic-speech-recognition-api-1?lang=zh";
 
 pub fn permission(tag: isize) -> Option<Permission> {
@@ -57,6 +62,14 @@ pub struct State<'a> {
     pub tap_live: bool,
     pub paused: bool,
     pub installed: bool,
+    pub visits: Visits,
+}
+
+struct Advice {
+    stage: Stage,
+    title: &'static str,
+    first: &'static str,
+    second: &'static str,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -136,7 +149,7 @@ impl State<'_> {
             } else {
                 "检查输入焦点，把识别结果输入光标所在位置。"
             },
-            status: if self.access.accessibility && self.access.post {
+            status: if self.access.allows(Permission::Accessibility) {
                 Granted
             } else {
                 Action("打开设置")
@@ -146,7 +159,7 @@ impl State<'_> {
         let listen = Step {
             title: "输入监控",
             detail: "在其他应用里识别快捷键，不记录你的输入内容。",
-            status: if self.access.listen {
+            status: if self.access.allows(Permission::Listen) {
                 Granted
             } else {
                 Action("打开设置")
@@ -178,6 +191,55 @@ impl State<'_> {
     pub fn should_open(&self, completed: bool) -> bool {
         !completed || !self.ready()
     }
+    pub fn can_restart(&self) -> bool {
+        [Permission::Accessibility, Permission::Listen]
+            .into_iter()
+            .any(|p| self.stage(p) != Stage::Initial)
+    }
+
+    // Preflight describes the current process. It cannot tell whether
+    // the user actually turned on a switch in System Settings.
+    fn stage(&self, permission: Permission) -> Stage {
+        if self.installed && !self.access.allows(permission) {
+            self.visits.stage(permission)
+        } else {
+            Stage::Initial
+        }
+    }
+
+    fn advice(&self) -> Option<Advice> {
+        if !self.installed || self.access.ready() {
+            return None;
+        }
+        let ax = self.stage(Permission::Accessibility);
+        let listen = self.stage(Permission::Listen);
+        if [ax, listen].contains(&Stage::Reopened) {
+            return Some(Advice {
+                stage: Stage::Reopened,
+                title: match (ax, listen) {
+                    (Stage::Reopened, Stage::Reopened) => "重启后，辅助功能和输入监控仍未生效",
+                    (Stage::Reopened, _) => "重启后，辅助功能仍未生效",
+                    _ => "重启后，输入监控仍未生效",
+                },
+                first: "先打开开关。若已开却没打勾，选中该列表中的 TingKey，点「−」移除。",
+                second: "点「+」添加「应用程序」里的 TingKey.app，打开开关，再重启听键。",
+            });
+        }
+        if [ax, listen].contains(&Stage::Visited) {
+            return Some(Advice {
+                stage: Stage::Visited,
+                title: "开关已打开，仍然没打勾？",
+                first: "先点「重新检查」。若辅助功能或输入监控仍未生效，点「重启听键」。",
+                second: "只会重启听键，无需重启 Mac。重新打开后会自动检查权限。",
+            });
+        }
+        Some(Advice {
+            stage: Stage::Initial,
+            title: "在「系统设置 → 隐私与安全性」中允许 TingKey",
+            first: "点上方「打开设置」，打开对应开关。返回时会自动检查权限。",
+            second: "若开关已开却没打勾，先点「重新检查」，仍未生效再重启听键。",
+        })
+    }
     fn tip(&self) -> (&'static str, &'static str) {
         if !self.installed {
             return (
@@ -198,10 +260,10 @@ impl State<'_> {
                 },
             );
         }
-        if !self.access.ready_for(self.asr()) {
+        if self.asr() && !self.access.allows(Permission::Microphone) {
             return (
-                "在「系统设置 → 隐私与安全性」中为 TingKey 开启对应权限。",
-                "返回时自动检查。若系统要求重新打开，请退出听键后再启动。",
+                "请允许听键使用麦克风。",
+                "在「隐私与安全性 → 麦克风」中打开 TingKey，返回后会自动检查。",
             );
         }
         if self.config_error || !self.available {
@@ -287,11 +349,13 @@ impl Row {
             status: label(parent, rect(432., y + 22., 78., 20.), 13., true),
         }
     }
-    fn apply(&self, step: Step) {
+    fn apply(&self, step: Step, stage: Stage) {
         use Status::*;
         let ok = matches!(step.status, Granted | Configured);
         let color = if ok {
             NSColor::systemGreenColor()
+        } else if stage != Stage::Initial {
+            NSColor::systemOrangeColor()
         } else if step.status == Managed {
             NSColor::secondaryLabelColor()
         } else {
@@ -299,13 +363,20 @@ impl Row {
         };
         let name = if ok {
             "checkmark.circle.fill"
+        } else if stage == Stage::Reopened {
+            "exclamationmark.circle.fill"
         } else {
             self.symbol
         };
         let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None);
         self.icon.setImage(icon.as_deref());
         self.icon.setContentTintColor(Some(&color));
-        self.title.setStringValue(&ns(step.title));
+        let title = match stage {
+            Stage::Initial => ns(step.title),
+            Stage::Visited => ns(&format!("{}  ·  待确认", step.title)),
+            Stage::Reopened => ns(&format!("{}  ·  未生效", step.title)),
+        };
+        self.title.setStringValue(&title);
         self.detail.setStringValue(&ns(step.detail));
         let show_button = matches!(step.status, Action(_) | Configured);
         self.action.setHidden(!show_button);
@@ -333,14 +404,17 @@ pub struct Guide {
     progress: Retained<NSTextField>,
     bar: Retained<NSProgressIndicator>,
     rows: [Row; 4],
+    notice: Retained<NSImageView>,
     tip: Retained<NSTextField>,
     hint: Retained<NSTextField>,
+    extra: Retained<NSTextField>,
+    restart: Retained<NSButton>,
     help: Retained<NSButton>,
     done: Retained<NSButton>,
 }
 impl Guide {
     pub fn new(mtm: MainThreadMarker, delegate: &AnyObject) -> Self {
-        let bounds = rect(0., 0., 570., 502.);
+        let bounds = rect(0., 0., 570., 548.);
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable;
@@ -368,19 +442,19 @@ impl Guide {
         background.setFillColor(&NSColor::windowBackgroundColor());
         window.setContentView(Some(&background));
         let view = background.contentView().expect("window contents");
-        let icon = picture(&view, rect(21., 420., 70., 70.));
+        let icon = picture(&view, rect(21., 466., 70., 70.));
         let image = NSApplication::sharedApplication(mtm).applicationIconImage();
         icon.setImage(image.as_deref());
-        let headline = label(&view, rect(102., 454., 290., 32.), 23., true);
-        let subtitle = label(&view, rect(102., 426., 315., 23.), 13., false);
-        let progress = label(&view, rect(437., 454., 110., 19.), 12., false);
+        let headline = label(&view, rect(102., 500., 290., 32.), 23., true);
+        let subtitle = label(&view, rect(102., 472., 315., 23.), 13., false);
+        let progress = label(&view, rect(437., 500., 110., 19.), 12., false);
         let bar = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            rect(438., 435., 104., 12.),
+            rect(438., 481., 104., 12.),
         );
         bar.setIndeterminate(false);
         view.addSubview(&bar);
-        let card = NSBox::initWithFrame(NSBox::alloc(mtm), rect(24., 139., 522., 266.));
+        let card = NSBox::initWithFrame(NSBox::alloc(mtm), rect(24., 185., 522., 266.));
         card.setTitlePosition(NSTitlePosition::NoTitle);
         card.setBoxType(NSBoxType::Custom);
         card.setBorderWidth(1.);
@@ -396,14 +470,26 @@ impl Guide {
             Row::new(&content, delegate, 66., "accessibility"),
             Row::new(&content, delegate, 0., "keyboard"),
         ];
-        let tip = label(&view, rect(27., 99., 520., 23.), 13., true);
-        let hint = label(&view, rect(27., 77., 520., 21.), 12., false);
+        let notice = picture(&view, rect(28., 141., 20., 20.));
+        let tip = label(&view, rect(55., 138., 490., 23.), 13., true);
+        let hint = label(&view, rect(55., 114., 490., 21.), 12., false);
+        let extra = label(&view, rect(55., 93., 490., 21.), 12., false);
+        let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(24., 71., 522., 2.));
+        separator.setBoxType(NSBoxType::Separator);
+        view.addSubview(&separator);
         let help = button(
             &view,
             delegate,
             HELP,
             "如何获取密钥？",
             rect(18., 20., 130., 32.),
+        );
+        let restart = button(
+            &view,
+            delegate,
+            RESTART,
+            "重启听键",
+            rect(218., 20., 102., 32.),
         );
         button(
             &view,
@@ -427,8 +513,11 @@ impl Guide {
             progress,
             bar,
             rows,
+            notice,
             tip,
             hint,
+            extra,
+            restart,
             help,
             done,
         }
@@ -452,8 +541,11 @@ impl Guide {
     }
     pub fn update(&self, s: &State<'_>) {
         let ready = s.ready();
+        let advice = s.advice();
         self.headline.setStringValue(&ns(if ready {
             "听键已就绪"
+        } else if advice.as_ref().is_some_and(|a| a.stage != Stage::Initial) {
+            "检查系统权限"
         } else {
             "欢迎使用听键"
         }));
@@ -469,13 +561,39 @@ impl Guide {
         self.bar.setMaxValue(total as f64);
         self.bar.setDoubleValue(n as f64);
         for (row, step) in self.rows.iter().zip(s.steps()) {
-            row.apply(step);
+            let stage = permission(step.tag).map_or(Stage::Initial, |p| s.stage(p));
+            row.apply(step, stage);
         }
-        let (tip, hint) = s.tip();
-        self.tip.setStringValue(&ns(tip));
-        self.hint.setStringValue(&ns(hint));
+        self.restart.setHidden(!s.can_restart());
+        let (symbol, color) = if let Some(note) = &advice {
+            self.tip.setStringValue(&ns(note.title));
+            self.hint.setStringValue(&ns(note.first));
+            self.extra.setStringValue(&ns(note.second));
+            match note.stage {
+                Stage::Initial => ("info.circle.fill", NSColor::controlAccentColor()),
+                Stage::Visited => ("arrow.clockwise.circle.fill", NSColor::controlAccentColor()),
+                Stage::Reopened => ("exclamationmark.circle.fill", NSColor::systemOrangeColor()),
+            }
+        } else {
+            let (tip, hint) = s.tip();
+            self.tip.setStringValue(&ns(tip));
+            self.hint.setStringValue(&ns(hint));
+            self.extra.setStringValue(ns_string!(""));
+            if ready && !s.paused && s.installed {
+                ("checkmark.circle.fill", NSColor::systemGreenColor())
+            } else {
+                ("info.circle.fill", NSColor::controlAccentColor())
+            }
+        };
+        self.notice.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None)
+                .as_deref(),
+        );
+        self.notice.setContentTintColor(Some(&color));
         let (tag, title) = if !s.installed {
             (REVEAL, "显示并退出")
+        } else if advice.is_some_and(|a| a.stage == Stage::Reopened) {
+            (LOCATE, "在访达中显示")
         } else if s.asr() && !s.available {
             (HELP, "如何获取密钥？")
         } else {
@@ -515,13 +633,61 @@ impl Guide {
             tap_live: false,
             paused: false,
             installed: true,
+            visits: Visits::default(),
         };
         self.update(&state);
         if self.rows[1].action.tag() != MIC
             || self.bar.doubleValue() != 0.
             || self.done.title().to_string() != "稍后设置"
+            || !self.restart.isHidden()
+            || !self.preview("initial")
         {
             return false;
+        }
+        state.available = true;
+        state.access.microphone = Access::Allowed;
+        state.visits.visit(Permission::Accessibility);
+        state.visits.visit(Permission::Listen);
+        self.update(&state);
+        if self.restart.isHidden()
+            || self.restart.tag() != RESTART
+            || self.bar.doubleValue() != 2.
+            || !self.rows[1].action.isHidden()
+            || !self.preview("restart")
+        {
+            return false;
+        }
+        state.access.accessibility = true;
+        state.access.post = true;
+        state.visits.clear_granted(state.access);
+        state.visits.listen = Stage::Reopened;
+        self.update(&state);
+        if self.bar.doubleValue() != 3.
+            || !self.rows[2].action.isHidden()
+            || self.rows[3].action.tag() != LISTEN
+            || self.help.tag() != LOCATE
+            || !self.extra.stringValue().to_string().contains("TingKey.app")
+            || !self.preview("repair")
+        {
+            return false;
+        }
+        state.access.listen = true;
+        state.visits.clear_granted(state.access);
+        state.tap_live = true;
+        self.update(&state);
+        self.rows[1].action.isHidden()
+            && self.bar.doubleValue() == 4.
+            && self.restart.isHidden()
+            && self.done.title().to_string() == "完成设置"
+            && self.preview("ready")
+    }
+    fn preview(&self, stage: &str) -> bool {
+        if std::env::var("TINGKEY_SETUP_STAGE")
+            .as_deref()
+            .unwrap_or("initial")
+            != stage
+        {
+            return true;
         }
         if let Some(path) = std::env::var_os("TINGKEY_SETUP_PREVIEW") {
             // Exercise the life cycle without taking keyboard focus from the
@@ -558,18 +724,7 @@ impl Guide {
                 return false;
             }
         }
-        state.access = Permissions {
-            microphone: Access::Allowed,
-            listen: true,
-            accessibility: true,
-            post: true,
-        };
-        state.available = true;
-        state.tap_live = true;
-        self.update(&state);
-        self.rows[1].action.isHidden()
-            && self.bar.doubleValue() == 4.
-            && self.done.title().to_string() == "完成设置"
+        true
     }
 }
 
@@ -592,6 +747,7 @@ mod tests {
             tap_live: true,
             paused: false,
             installed: true,
+            visits: Visits::default(),
         }
     }
 
@@ -663,6 +819,48 @@ mod tests {
         s.available = true;
         s.tap_live = false;
         assert!(!s.ready());
+    }
+
+    #[test]
+    fn advise_restart_only_after_settings_and_repair_only_after_reopen() {
+        let config = Config::default();
+        let mut s = state(&config);
+        s.access.listen = false;
+        s.access.post = false;
+        assert_eq!(s.advice().unwrap().stage, Stage::Initial);
+        assert!(!s.can_restart());
+        s.visits.visit(Permission::Accessibility);
+        assert_eq!(s.advice().unwrap().stage, Stage::Visited);
+        assert!(s.can_restart());
+        assert_eq!(s.stage(Permission::Listen), Stage::Initial);
+        s.visits.accessibility = Stage::Reopened;
+        assert_eq!(s.advice().unwrap().title, "重启后，辅助功能仍未生效");
+        s.visits.listen = Stage::Reopened;
+        assert_eq!(
+            s.advice().unwrap().title,
+            "重启后，辅助功能和输入监控仍未生效"
+        );
+        s.access.post = true;
+        assert_eq!(s.advice().unwrap().title, "重启后，输入监控仍未生效");
+        s.access.listen = true;
+        assert!(s.advice().is_none());
+        assert!(!s.can_restart());
+    }
+
+    #[test]
+    fn microphone_only_and_uninstalled_copies_never_suggest_readding() {
+        let config = Config::default();
+        let mut s = state(&config);
+        s.access.microphone = Access::Denied;
+        s.visits.listen = Stage::Reopened;
+        assert!(!s.can_restart());
+        assert!(s.advice().is_none());
+        assert!(s.tip().0.contains("麦克风"));
+        s.access.listen = false;
+        s.installed = false;
+        assert!(s.tip().0.contains("应用程序"));
+        assert!(!s.can_restart());
+        assert!(s.advice().is_none());
     }
 
     #[test]

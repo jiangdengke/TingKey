@@ -6,6 +6,7 @@ mod editor;
 mod input_source;
 mod keyboard;
 mod permissions;
+pub mod relaunch;
 pub use cf::Timer;
 pub use editor::probe_editor;
 pub use input_source::{Inputs, Observer};

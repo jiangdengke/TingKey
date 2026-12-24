@@ -37,8 +37,15 @@ impl Permissions {
             }
         }
     }
+    pub fn allows(self, permission: Permission) -> bool {
+        match permission {
+            Permission::Microphone => self.microphone == Access::Allowed,
+            Permission::Accessibility => self.accessibility && self.post,
+            Permission::Listen => self.listen,
+        }
+    }
     pub fn ready(self) -> bool {
-        self.accessibility && self.post && self.listen
+        self.allows(Permission::Accessibility) && self.allows(Permission::Listen)
     }
     pub fn ready_for(self, asr: bool) -> bool {
         self.ready() && (!asr || self.microphone == Access::Allowed)
@@ -74,7 +81,7 @@ impl Permissions {
             Permission::Microphone => {
                 Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
             }
-            Permission::Accessibility if !(self.accessibility && self.post) => {
+            Permission::Accessibility if !self.allows(permission) => {
                 unsafe {
                     CGRequestPostEventAccess();
                 }
@@ -82,7 +89,7 @@ impl Permissions {
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                 )
             }
-            Permission::Listen if !self.listen => {
+            Permission::Listen if !self.allows(permission) => {
                 unsafe {
                     CGRequestListenEventAccess();
                 }

@@ -1,6 +1,6 @@
 [package]
 name = "tingkey"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 description = "听键 · 按住说话，松手成字。"
 publish = false
@@ -25,7 +25,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6.3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSBundle", "NSEnumerator", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSRunLoop", "NSString", "NSThread", "NSURL", "NSValue"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSAlert", "NSBitmapImageRep", "NSImageRep", "NSBox", "NSCell", "NSColor", "NSFont", "NSImageView", "NSProgressIndicator", "NSGraphics", "NSPasteboard", "NSSecureTextField", "NSPopUpButton", "NSPanel", "NSScreen", "NSApplication", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "block2", "objc2-core-foundation", "NSAlert", "NSBitmapImageRep", "NSImageRep", "NSBox", "NSCell", "NSColor", "NSFont", "NSImageView", "NSProgressIndicator", "NSGraphics", "NSPasteboard", "NSSecureTextField", "NSPopUpButton", "NSPanel", "NSScreen", "NSApplication", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
 
 [profile.release]

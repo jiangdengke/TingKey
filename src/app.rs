@@ -37,6 +37,7 @@ pub struct Paths {
     log: PathBuf,
     bundle: PathBuf,
     completed: PathBuf,
+    permission_visits: PathBuf,
 }
 impl Paths {
     pub fn new(home: PathBuf) -> Self {
@@ -45,6 +46,8 @@ impl Paths {
             log: home.join("Library/Logs/TingKey/TingKey.log"),
             bundle: NSBundle::mainBundle().bundlePath().to_string().into(),
             completed: home.join("Library/Application Support/TingKey/setup-v1.done"),
+            permission_visits: home
+                .join("Library/Application Support/TingKey/setup-permissions.pending"),
             home,
         }
     }
@@ -85,6 +88,7 @@ struct App {
     _observer: Observer,
     menu: Option<menu::Menu>,
     guide: Option<setup::Guide>,
+    visits: setup::Visits,
     feedback: Feedback,
     frontmost: bool,
     timer: Timer,
@@ -117,6 +121,11 @@ impl App {
             voice,
             sender: Sender::default(),
         };
+        let visits = if !smoke && setup::in_applications(&paths.bundle, &paths.home) {
+            setup::Visits::load(&paths.permission_visits)
+        } else {
+            setup::Visits::default()
+        };
         Self {
             mtm,
             paths,
@@ -148,6 +157,7 @@ impl App {
             _observer: Observer::new(mtm),
             menu: None,
             guide: None,
+            visits,
             feedback: Feedback::new(mtm),
             frontmost: false,
             timer: Timer::default(),
@@ -181,6 +191,7 @@ impl App {
     }
     fn refresh(&mut self) {
         self.access = Permissions::check();
+        self.update_visits(|visits, access| visits.clear_granted(access));
         if self.disabled || self.tap.as_ref().is_some_and(|t| !t.live()) {
             self.close_tap();
             self.disabled = false;
@@ -353,6 +364,14 @@ impl App {
             tap_live: self.tap.is_some(),
             paused: self.paused,
             installed: setup::in_applications(&self.paths.bundle, &self.paths.home),
+            visits: self.visits,
+        }
+    }
+    fn update_visits(&mut self, change: impl FnOnce(&mut setup::Visits, Permissions)) {
+        let previous = self.visits;
+        change(&mut self.visits, self.access);
+        if previous != self.visits && self.visits.save(&self.paths.permission_visits).is_err() {
+            warn!("unable to save setup permission reminder");
         }
     }
     fn show_guide(&mut self) {
@@ -709,13 +728,60 @@ fn reveal_bundle(path: &std::path::Path) {
         .activateFileViewerSelectingURLs(&objc2_foundation::NSArray::from_retained_slice(&[url]));
 }
 
+fn restart_for_permissions(mtm: MainThreadMarker) {
+    let should_restart = with(|a| {
+        if a.smoke || a.dialog || !a.machine.can_start() || a.system.job.is_some() {
+            return false;
+        }
+        // Permissions may have become effective since the last frame.
+        a.check_guide();
+        if !a.setup_state().can_restart() {
+            return false;
+        }
+        a.dialog = true;
+        a.close_tap();
+        true
+    });
+    if should_restart == Some(true) {
+        platform::relaunch::start(|launched| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            if launched {
+                NSApplication::sharedApplication(mtm).terminate(None);
+            } else {
+                menu::message(
+                    mtm,
+                    "听键未能自动重启",
+                    "请在菜单栏退出听键，再从「应用程序」打开 TingKey。",
+                );
+                with(|a| {
+                    a.dialog = false;
+                    a.refresh();
+                    a.render();
+                    a.schedule();
+                });
+            }
+        });
+    } else if should_restart == Some(false) && with(|a| a.system.job.is_some()) == Some(true) {
+        menu::message(mtm, "正在识别", "请等本次输入结束后再重启听键。");
+    }
+}
+
 fn setup_action(tag: isize, mtm: MainThreadMarker) {
     if let Some(permission) = setup::permission(tag) {
-        let Some(asr) = with(|a| a.cfg.backend == Backend::Asr) else {
+        let access = Permissions::check();
+        let Some(asr) = with(|a| {
+            if !a.smoke && a.setup_state().installed && !access.allows(permission) {
+                // Save before the system prompt can quit and reopen us.
+                a.update_visits(|visits, _| visits.visit(permission));
+            }
+            a.cfg.backend == Backend::Asr
+        }) else {
             return;
         };
         // The OS can run a nested event loop while asking. Release STATE first.
-        if let Some(link) = Permissions::check().request(permission, asr) {
+        if let Some(link) = access.request(permission, asr) {
             menu::visit(mtm, link);
         }
         with(App::check_guide);
@@ -726,17 +792,41 @@ fn setup_action(tag: isize, mtm: MainThreadMarker) {
             with(|a| a.dismiss_guide());
         }
         setup::CHECK => {
-            let result = with(|a| a.reload());
+            let result = with(|a| {
+                // A manual recheck also covers people who opened Settings
+                // themselves. Automatic refresh never advances the advice.
+                if !a.smoke && a.setup_state().installed && !a.visits.pending() {
+                    let current = Permissions::check();
+                    a.update_visits(|visits, _| {
+                        for p in [
+                            platform::Permission::Accessibility,
+                            platform::Permission::Listen,
+                        ] {
+                            if !current.allows(p) {
+                                visits.visit(p);
+                            }
+                        }
+                    });
+                }
+                if a.config_error || !a.available || a.stamp != a.paths.stamp() {
+                    a.reload()
+                } else {
+                    Ok(())
+                }
+            });
             if let Some(Err(e)) = result {
                 menu::message(mtm, "无法重新加载配置", &e);
             }
             with(App::check_guide);
         }
+        setup::RESTART => restart_for_permissions(mtm),
         setup::HELP => menu::visit(mtm, setup::DOCS),
-        setup::REVEAL => {
+        setup::REVEAL | setup::LOCATE => {
             if let Some(bundle) = with(|a| a.paths.bundle.clone()) {
                 reveal_bundle(&bundle);
-                NSApplication::sharedApplication(mtm).terminate(None);
+                if tag == setup::REVEAL {
+                    NSApplication::sharedApplication(mtm).terminate(None);
+                }
             }
         }
         menu::ASR | menu::SHORTCUTS | menu::CONFIG => action(tag, mtm),
@@ -760,13 +850,14 @@ define_class!(
             with(|a| {
                 a.menu = Some(menu::Menu::install(self.mtm(), self));
                 a.guide = Some(setup::Guide::new(self.mtm(),self));
+                let returning = a.visits.pending() || platform::relaunch::requested();
                 a.preferences();
                 a.render();
                 a.check_at = a.now() + 2500;
                 if a.smoke {
                     a.timer.arm(250);
                 } else {
-                    if a.setup_state().should_open(a.paths.completed.is_file()){
+                    if returning || a.setup_state().should_open(a.paths.completed.is_file()){
                         a.show_guide();
                     }
                     a.schedule();
@@ -898,7 +989,7 @@ pub fn run(mtm: MainThreadMarker, paths: Paths, smoke: bool) -> io::Result<()> {
         platform::watch_exit();
         config::ensure_file(&paths.config)?;
         let file = File::create(paths.config.with_extension("lock"))?;
-        match file.try_lock() {
+        match platform::relaunch::lock(mtm, &file) {
             Ok(()) => lock = Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let app = NSApplication::sharedApplication(mtm);

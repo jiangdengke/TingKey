@@ -20,6 +20,10 @@ pub trait Editor {
     fn asynchronous(&self) -> bool {
         false
     }
+    /// Chromium may expose a CSS placeholder before the empty caret.
+    fn generated_hint(&self) -> Option<bool> {
+        Some(false)
+    }
 }
 
 enum Pending {
@@ -31,14 +35,20 @@ enum Pending {
     Write,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placeholder {
+    None,
+    LineBreak,
+    Overlay,
+}
+
 pub struct Draft {
     start: usize,
     original_len: usize,
     written: String,
     pending: Option<(Pending, Instant)>,
-    // An empty contenteditable can report its placeholder <br> as one
-    // character. It disappears on the first insertion and returns on Esc.
-    placeholder: bool,
+    // Only the first insertion can displace an empty editor's hint.
+    placeholder: Placeholder,
     cancelling: bool,
 }
 
@@ -55,12 +65,26 @@ impl Draft {
         if selection.start != selection.end || selection.end > characters {
             return None;
         }
+        // A bare <br> accounts for one character. In Hermes, Chromium
+        // also counts ::before text and places the caret AFTER the hint,
+        // immediately before the optional <br>. Don't assume it's empty.
+        let placeholder = if editor.asynchronous() && selection.start == 0 && characters == 1 {
+            Placeholder::LineBreak
+        } else if selection.start > 0
+            && characters - selection.start <= 1
+            && editor.generated_hint() == Some(true)
+        {
+            tracing::debug!("detected editor placeholder overlay");
+            Placeholder::Overlay
+        } else {
+            Placeholder::None
+        };
         Some(Self {
             start: selection.start,
             original_len: characters,
             written: String::new(),
             pending: None,
-            placeholder: editor.asynchronous() && characters == 1 && selection.start == 0,
+            placeholder,
             cancelling: false,
         })
     }
@@ -76,15 +100,14 @@ impl Draft {
         self.start + self.written.encode_utf16().count()
     }
     fn owns(&self, editor: &impl Editor, selection: Range<usize>) -> bool {
+        editor
+            .position()
+            .is_some_and(|pos| self.owns_at(editor, &pos, selection))
+    }
+    fn owns_at(&self, editor: &impl Editor, pos: &Position, selection: Range<usize>) -> bool {
         let len = self.written.encode_utf16().count();
-        let Some(total) = self.original_len.checked_add(len) else {
-            return false;
-        };
-        editor.position()
-            == Some(Position {
-                selection,
-                characters: total,
-            })
+        pos.selection == selection
+            && self.original_len.checked_add(len) == Some(pos.characters)
             && (len == 0 || editor.matches(self.start..self.start + len, &self.written))
     }
 
@@ -148,38 +171,38 @@ impl Draft {
     }
 
     fn confirmed(&mut self, editor: &impl Editor) -> bool {
+        let Some(pos) = editor.position() else {
+            return false;
+        };
         let end = self.end();
-        if self.owns(editor, end..end) {
-            if self.has_text() {
-                self.placeholder = false;
-            }
+        // A renderer can briefly report both the CSS hint AND the new
+        // text. Do not commit an insertion point inside that transient frame.
+        if self.placeholder != Placeholder::Overlay && self.owns_at(editor, &pos, end..end) {
+            self.placeholder = Placeholder::None;
             return true;
         }
-        // Accept the disappearing placeholder only with a verified full
-        // match at offset zero. Never use the count alone as confirmation.
-        if self.placeholder
-            && self.has_text()
-            && editor.position()
-                == Some(Position {
-                    selection: end..end,
-                    characters: end,
-                })
-            && editor.matches(0..end, &self.written)
+        let len = end - self.start;
+        if self.placeholder == Placeholder::None
+            || len == 0
+            || pos.selection != (len..len)
+            || pos.characters != len
+            // If the hint and the write have the same length, require
+            // evidence that the overlay itself has actually disappeared.
+            || (self.start == len && self.original_len == len && editor.generated_hint() != Some(false))
+            || !editor.matches(0..len, &self.written)
         {
-            self.original_len = 0;
-            self.placeholder = false;
-            return true;
+            return false;
         }
-        false
+        self.start = 0;
+        self.original_len = 0;
+        self.placeholder = Placeholder::None;
+        true
     }
 
     /// Wait without blocking the main run loop. A stale selection is never
     /// treated as permission to overwrite, and a write is never repeated.
     pub fn poll(&mut self, editor: &impl Editor) -> Result<(), &'static str> {
         while let Some((pending, since)) = self.pending.take() {
-            if since.elapsed() >= ACK_TIMEOUT {
-                return Err(UNCONFIRMED);
-            }
             match pending {
                 Pending::Selection { from, shared, next }
                     if self.owns(editor, from..self.end()) =>
@@ -201,6 +224,16 @@ impl Draft {
                 // empty rich editor the placeholder may already be back.
                 Pending::Write if self.cancelling && !self.has_text() => {}
                 _ if editor.asynchronous() => {
+                    // A late run-loop turn can already see the correct
+                    // result. Only time out an acknowledgement still missing.
+                    if since.elapsed() >= ACK_TIMEOUT {
+                        let operation = match pending {
+                            Pending::Write => "write",
+                            Pending::Selection { .. } => "selection",
+                        };
+                        tracing::debug!(operation, placeholder = ?self.placeholder, "editor acknowledgement timed out");
+                        return Err(UNCONFIRMED);
+                    }
                     self.pending = Some((pending, since));
                     break;
                 }

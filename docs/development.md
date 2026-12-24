@@ -2,7 +2,7 @@
 
 # 开发指南
 
-[本地构建](#本机开发与联调) · [GitHub Actions](#常规构建用-github-actions) · [代码结构](#代码结构) · [验证范围](#验证范围)
+[本地构建](#本机开发与联调) · [GitHub Actions](#常规构建用-github-actions) · [发布正式版](#发布正式版) · [代码结构](#代码结构) · [验证范围](#验证范围)
 
 ## 本机开发与联调
 
@@ -32,7 +32,7 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 
 ## 常规构建用 GitHub Actions
 
-[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送 `v*` 标签都会触发，默认使用 `macos-15`。在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可手动运行，也可改选 `macos-26` 验证较新的系统镜像。
+[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送正式版本标签都会触发，默认使用 `macos-15`。在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可手动运行，也可改选 `macos-26` 验证较新的系统镜像。手动运行只构建和测试。
 
 在运行详情页的 **Artifacts** 下载所需文件，保留期为 14 天。
 
@@ -43,9 +43,26 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 | `TingKey-source.zip` | 包含 Rust 源码、Cargo.lock、图标、配置、脚本和工作流 |
 | `SHA256SUMS.txt` | 与本次构建的 DMG 和两个 ZIP 对应。把四个文件放在同一目录，执行 `shasum -a 256 -c SHA256SUMS.txt` 校验 |
 
-Runner 执行 `bash scripts/check.sh --ci`，完成格式、Clippy、测试、release 构建和打包。脚本会重新解压，检查签名、arm64 架构、执行权限、Info.plist 和源码包中的关键文件。使用 [upload-artifact 的单文件直传](https://github.com/actions/upload-artifact) 保留原始 ZIP，避免二次打包。工作流只有仓库读取权限，无需配置签名证书，不会自动发布 GitHub Release 或提交 Apple 公证。
+Runner 执行 `bash scripts/check.sh --ci`，检查版本一致性、格式、Clippy、测试、release 构建和打包。脚本会重新解压，检查签名、arm64 架构、执行权限、Info.plist 和源码包中的关键文件。使用 [upload-artifact 的单文件直传](https://github.com/actions/upload-artifact) 保留原始 ZIP，避免二次打包。构建任务只有仓库读取权限，使用临时签名，不提交 Apple 公证。
 
 云端不启动菜单、不申请系统权限。真实录音、服务鉴权、菜单交互、文字上屏及输入法恢复仍需在有图形会话的 Mac 上验证。
+
+## 发布正式版
+
+只有推送 `v主版本.次版本.修订号` 格式的标签才会触发发布。标签必须匹配 `Cargo.toml` 和 `resources/Info.plist` 的版本。预发布标签、分支推送和 PR 都不会创建 Release。
+
+1. 更新版本、`Cargo.lock` 和 `CFBundleVersion`。可按[首版说明](releases/v0.4.1.md)的格式添加 `docs/releases/v版本号.md`，发布时会附在 GitHub 自动生成的更新记录之前。
+2. 在 Mac 上运行 `./scripts/check.sh`，将待发布的提交推送到 `main`。确认本地 HEAD 就是待发布提交后执行以下命令。
+
+```bash
+version="$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)"
+git tag -a "v$version" -m "TingKey v$version"
+git push origin "refs/tags/v$version"
+```
+
+3. 在 [Actions](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 查看标签对应的运行记录。macOS 构建成功后，独立发布任务会取回同一次运行的四个文件，复核 SHA-256 和标签指向，再通过 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 [Release](https://github.com/jiangdengke/TingKey/releases)。只有发布任务获得 `contents: write`，使用本次运行的 `GITHUB_TOKEN`。
+
+若运行器暂时不可用，可重跑原标签的工作流。发布任务发现已有同名 Release 或草稿时会停止，避免覆盖已上传的文件。正式版的[固定下载地址](https://github.com/jiangdengke/TingKey/releases/latest/download/TingKey.dmg)始终指向标记为 Latest 的版本。
 
 ## 代码结构
 

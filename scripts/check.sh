@@ -6,6 +6,18 @@ case "${1:-}" in
   --ci) mode=ci ;;
   *) echo "用法：$0 [--ci]" >&2; exit 2 ;;
 esac
+version="$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract packages.0.version raw -)"
+bundle_version="$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)"
+if [[ "$version" != "$bundle_version" ]]; then
+  echo "Cargo.toml 版本 $version 与 Info.plist 版本 $bundle_version 不一致" >&2
+  exit 1
+fi
+if [[ -n "${RELEASE_TAG:-}" ]]; then
+  if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$RELEASE_TAG" != "v$version" ]]; then
+    echo "发布标签必须是 v${version}，当前为 $RELEASE_TAG" >&2
+    exit 1
+  fi
+fi
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked

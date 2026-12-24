@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main, master]
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
       runner:
@@ -25,8 +25,11 @@ concurrency:
 jobs:
   build:
     name: Rust Stable · macOS arm64
+    if: ${{ !github.event.deleted }}
     runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 25
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -43,7 +46,13 @@ jobs:
           xcrun --show-sdk-version
           test "$(uname -m)" = arm64
 
+      - name: Record the checked-out commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Check, test, build and verify the packages
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
         run: bash scripts/check.sh --ci
 
       # ditto already archived the signed bundle, including its executable bits.
@@ -78,3 +87,56 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Download the actual files from this run. Do not extract the signed
+      # application ZIP or execute any project code in the publishing job.
+      - name: Download verified packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Verify assets and stage release notes
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum TingKey.dmg TingKey.zip TingKey-source.zip | diff -u SHA256SUMS.txt -
+          notes="TingKey/docs/releases/$GITHUB_REF_NAME.md"
+          if unzip -Z1 TingKey-source.zip | grep -Fx "$notes" >/dev/null; then
+            unzip -p TingKey-source.zip "$notes" > notes.md
+          else
+            echo '适用于 macOS 13 及以上版本的 Apple Silicon Mac。下载 TingKey.dmg，打开后把听键拖入「应用程序」。安装包使用临时签名，未经 Apple 公证。' > notes.md
+          fi
+
+      - name: Publish tagged version
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          if [[ "$remote_commit" != "$BUILD_COMMIT" ]]; then
+            echo "::error::Tag no longer matches the verified build."
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release or draft already exists for $tag. Refusing to overwrite it."
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "TingKey $tag" --generate-notes --notes "$(cat notes.md)" \
+            TingKey.dmg TingKey.zip TingKey-source.zip SHA256SUMS.txt

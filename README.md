@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="#安装"><strong>安装</strong></a> ·
+  <a href="https://github.com/jiangdengke/TingKey/releases/latest/download/TingKey.dmg"><strong>下载 DMG</strong></a> ·
   <a href="#首次设置">设置</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="docs/guide.md">使用手册</a> ·
@@ -29,7 +29,19 @@
 
 适用于搭载 **Apple Silicon** 的 Mac，需要 **macOS 13 或更高版本**。
 
-**从源码构建**　准备好 Xcode Command Line Tools 和 [Rust Stable](https://www.rust-lang.org/tools/install)，在终端运行以下命令。构建时无需语音服务密钥。
+**[下载最新版 TingKey.dmg](https://github.com/jiangdengke/TingKey/releases/latest/download/TingKey.dmg)**　·　[应用 ZIP](https://github.com/jiangdengke/TingKey/releases/latest/download/TingKey.zip)　·　[更新记录与校验文件](https://github.com/jiangdengke/TingKey/releases/latest)
+
+1. 如果正在使用旧版，先从菜单栏退出听键。
+2. 打开下载的磁盘映像，把 **TingKey.app** 拖到 **Applications（应用程序）**，然后推出磁盘。
+3. 从「应用程序」启动听键。图标会出现在屏幕顶部的菜单栏，Dock 中没有图标。
+
+> [!NOTE]
+> 安装包使用本机临时签名，未经 Apple 公证。macOS 可能拦截下载的应用，遇到这种情况可以在自己的 Mac 上从源码构建。更换版本后若快捷键失效，请从「使用引导」重新检查权限，按系统提示退出并重新打开听键。
+
+<details>
+<summary>从源码构建</summary>
+
+准备好 Xcode Command Line Tools 和 [Rust Stable](https://www.rust-lang.org/tools/install)，在终端运行以下命令。构建时无需语音服务密钥。
 
 ```bash
 git clone https://github.com/jiangdengke/TingKey.git
@@ -38,12 +50,9 @@ cd TingKey
 open dist/TingKey.dmg
 ```
 
-**下载构建包**　也可以登录 GitHub，打开 [GitHub Actions](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml)，在 `main` 分支成功运行的 **Artifacts** 中下载 `TingKey.dmg`。如果没有可用的构建包，请使用上面的命令。
+如需测试还未发布的改动，请参阅[开发指南](docs/development.md#常规构建用-github-actions)。
 
-打开磁盘映像，把 **TingKey.app** 拖到 **Applications（应用程序）**，推出磁盘，再从「应用程序」启动。听键图标会出现在屏幕顶部的菜单栏，Dock 中没有图标。升级前请先从菜单栏退出旧版。
-
-> [!NOTE]
-> 默认构建使用本机临时签名，未经 Apple 公证。macOS 可能拦截下载的应用，遇到这种情况可以在自己的 Mac 上从源码构建。更换版本后若快捷键失效，请从「使用引导」重新检查权限，按系统提示退出并重新打开听键。
+</details>
 
 ## 首次设置
 

@@ -6,6 +6,14 @@ on:
     branches: [main, master]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Apple Silicon runner image
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -17,7 +25,7 @@ concurrency:
 jobs:
   build:
     name: Rust Stable · macOS arm64
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: stable

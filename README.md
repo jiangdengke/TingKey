@@ -88,7 +88,7 @@ TingKey 是一个 Rust 编写的 macOS 菜单栏应用。平时使用你习惯�
 
 ### 常规构建用 GitHub Actions
 
-[macos.yml](.github/workflows/macos.yml) 在 GitHub 托管的 [macos-26 Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送 `v*` 标签都会触发。工作流进入默认分支后，也能在「Actions → Build TingKey for macOS → Run workflow」手动运行。
+[macos.yml](.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送 `v*` 标签都会触发，默认使用 `macos-15`。在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可手动运行，也可改选 `macos-26` 验证较新的系统镜像。
 
 在运行详情页的 **Artifacts** 下载所需文件，保留期为 14 天。
 

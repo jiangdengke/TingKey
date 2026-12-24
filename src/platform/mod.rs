@@ -1,0 +1,74 @@
+mod cf;
+mod input_source;
+mod keyboard;
+mod permissions;
+pub use cf::Timer;
+pub use input_source::{Inputs, Observer};
+pub use keyboard::{Filter, Sender, Tap, physical};
+pub use permissions::Permissions;
+
+use objc2_service_management::{SMAppService, SMAppServiceStatus as Status};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tingkey::{hotkey::Hotkey, state_machine::Bridge, voice::Target};
+
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn watch_exit() {
+    // Signal handlers never call AppKit, TIS, allocators or the logger.
+    extern "C" fn mark_exit(_: libc::c_int) {
+        EXIT_REQUESTED.store(true, Ordering::Relaxed);
+    }
+    unsafe {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            libc::signal(signal, mark_exit as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+pub fn exiting() -> bool {
+    EXIT_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub struct System {
+    pub inputs: Inputs,
+    pub sender: Sender,
+    pub voice: Hotkey,
+}
+impl Bridge for System {
+    fn current(&self) -> Option<String> {
+        self.inputs.current()
+    }
+    fn target(&self, current: &str, requested: &str) -> Result<Target, &'static str> {
+        self.inputs.target(current, requested)
+    }
+    fn select(&self, id: &str) -> bool {
+        self.inputs.select(id)
+    }
+    fn press(&mut self) -> bool {
+        self.sender.press(&self.voice)
+    }
+    fn release(&mut self) {
+        self.sender.release();
+    }
+}
+
+pub fn login(enabled: bool) -> Result<(), String> {
+    // mainAppService represents this signed bundle only. Never create a daemon.
+    unsafe {
+        let service = SMAppService::mainAppService();
+        let state = service.status();
+        let registered = matches!(state, Status::Enabled | Status::RequiresApproval);
+        if enabled != registered {
+            let result = if enabled {
+                service.registerAndReturnError()
+            } else {
+                service.unregisterAndReturnError()
+            };
+            result.map_err(|e| e.localizedDescription().to_string())?;
+        }
+        if enabled && service.status() != Status::Enabled {
+            return Err("请在系统设置 → 通用 → 登录项中允许 TingKey".into());
+        }
+        Ok(())
+    }
+}

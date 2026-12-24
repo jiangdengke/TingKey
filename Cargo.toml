@@ -1,0 +1,28 @@
+[package]
+name = "tingkey"
+version = "0.1.0"
+edition = "2024"
+description = "听键 · 按住说话，松手成字。"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSEnumerator", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSRunLoop", "NSString", "NSThread", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAlert", "NSCell", "NSGraphics", "NSPopUpButton", "NSApplication", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Keep build-time proc macros intact for dyld on recent macOS versions.
+[profile.release.build-override]
+strip = "none"

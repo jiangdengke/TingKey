@@ -1,0 +1,20 @@
+# TingKey · 听键。修改后保存即可生效，时间单位为毫秒。
+trigger_hotkey = "RightCommand"
+voice_hotkey = "LeftOption"   # 须与豆包里设置的语音键完全一致
+hold_threshold_ms = 260
+double_click_ms = 320
+hands_free = true
+launch_at_login = false
+log_level = "info"             # error / warn / info / debug / trace
+
+# switch：切换并确认后发键。global：须先在豆包中开启全局语音，推荐配合临时模式。
+activation = "switch"
+# auto / hold / toggle（点按开始，再点按结束）/ tap（旧版仅点按开始）/ warmup_hold
+voice_strategy = "auto"
+# 留空自动检测。多个豆包模式时，可填写“检测豆包输入法”里列出的完整 ID。
+input_source_id = ""
+switch_timeout_ms = 2000
+settle_ms = 350                # 切换确认后额外等待，已是目标或 global 时跳过
+restore_delay_ms = 1000        # 识别结果上屏较慢时请调大
+tap_ms = 120
+warmup_gap_ms = 220

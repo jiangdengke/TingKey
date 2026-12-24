@@ -1,0 +1,59 @@
+#[cfg(target_os = "macos")]
+mod app;
+#[cfg(target_os = "macos")]
+mod logging;
+#[cfg(target_os = "macos")]
+mod menu;
+#[cfg(target_os = "macos")]
+mod platform;
+
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    let mtm = objc2_foundation::MainThreadMarker::new().expect("macOS main thread");
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let home = std::env::home_dir().expect("home directory");
+    let paths = app::Paths::new(home);
+    if args.iter().any(|arg| arg == "--probe-tap") {
+        if !platform::Permissions::check().ready() {
+            eprintln!("权限尚未就绪，已跳过 CGEventTap 探测");
+            return std::process::ExitCode::FAILURE;
+        }
+        // Do not enter the run loop. The probe cannot receive keyboard input.
+        if platform::Tap::install().is_some_and(|tap| tap.live()) {
+            println!("CGEventTap 创建、启用及释放成功");
+            return std::process::ExitCode::SUCCESS;
+        }
+        eprintln!("CGEventTap 创建或启用失败");
+        return std::process::ExitCode::FAILURE;
+    }
+    if args.iter().any(|arg| arg == "--diagnose") {
+        objc2::rc::autoreleasepool(|_| {
+            let inputs = platform::Inputs::new(mtm, paths.home);
+            let cfg = tingkey::config::Config::read(&paths.config);
+            println!(
+                "TingKey {}\n{}\n当前输入源 {}\n配置 {}\n{}",
+                env!("CARGO_PKG_VERSION"),
+                platform::Permissions::check().report(),
+                inputs.current().as_deref().unwrap_or("未知"),
+                if cfg.is_ok() {
+                    "有效"
+                } else {
+                    "文件未生成或格式错误"
+                },
+                inputs.diagnosis(&cfg.unwrap_or_default())
+            );
+        });
+        return std::process::ExitCode::SUCCESS;
+    }
+    let smoke = args.iter().any(|arg| arg == "--smoke-test");
+    if let Err(e) = app::run(mtm, paths, smoke) {
+        eprintln!("TingKey 启动失败：{e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("TingKey 需要 macOS 13 或更高版本。");
+}

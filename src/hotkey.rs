@@ -40,7 +40,7 @@ pub fn modifier_flags(code: u16) -> u64 {
 /// Some events carry a stale side bit after key-up, or only the family
 /// bit. Query physical modifiers only in the latter case, never ordinary keys.
 pub fn resolve_modifier_flags(mut flags: u64, mut held: impl FnMut(u16) -> bool) -> u64 {
-    for pair in MODS.chunks_exact(2) {
+    for pair in MODS.as_chunks::<2>().0 {
         let family = pair[0].3;
         let sides = pair[0].2 | pair[1].2;
         if flags & family == 0 {

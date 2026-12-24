@@ -2,14 +2,14 @@
 //! channel, so cancelling permanently disconnects late responses from that job.
 use super::{
     Permissions, audio,
-    cf::{CFEqual, NIL, Owned, Ref},
+    editor::{Focus, foreground, secure},
     keyboard,
 };
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
-use objc2_foundation::{NSString, ns_string};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+use objc2_foundation::NSString;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
@@ -18,50 +18,38 @@ use std::{
 use tingkey::{
     asr::{self, Keys},
     config::{Config, Output},
+    inline::Draft,
 };
 use tokio::sync::oneshot;
 
 type Outcome = Result<String, &'static str>;
 
-#[link(name = "Carbon", kind = "framework")]
-unsafe extern "C" {
-    fn IsSecureEventInputEnabled() -> u8;
-}
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXUIElementCreateApplication(pid: i32) -> Ref;
-    fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
-    fn AXUIElementCopyAttributeValue(element: Ref, key: Ref, value: *mut Ref) -> i32;
-}
-// Retain just an opaque element identity. Never request AXValue, selection,
-// text ranges, window titles or the contents of the editor.
-fn focused_element(pid: i32) -> Option<Owned> {
-    unsafe {
-        let app = Owned::take(AXUIElementCreateApplication(pid))?;
-        if AXUIElementSetMessagingTimeout(app.raw(), 0.05) != 0 {
-            return None;
+// Keep only the latest complete hypothesis. The UI owns the slot for this
+// recording; a late notification never carries text into another session.
+#[derive(Clone, Default)]
+struct Partial(Arc<Mutex<Option<String>>>);
+
+impl Partial {
+    fn publish(&self, text: &str) {
+        let notify = self
+            .0
+            .lock()
+            .is_ok_and(|mut slot| slot.replace(text.to_owned()).is_none());
+        if notify {
+            dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
         }
-        let attr = ns_string!("AXFocusedUIElement") as *const NSString as Ref;
-        let mut result = NIL;
-        if AXUIElementCopyAttributeValue(app.raw(), attr, &mut result) != 0 {
-            return None;
-        }
-        Owned::take(result)
     }
-}
-fn foreground() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|a| a.processIdentifier())
-        .filter(|pid| *pid > 0)
-}
-fn secure() -> bool {
-    unsafe { IsSecureEventInputEnabled() != 0 }
+    fn take(&self) -> Option<String> {
+        self.0.lock().ok()?.take()
+    }
 }
 
 pub struct Job {
     pid: i32,
-    focus: Option<Owned>,
+    focus: Option<Focus>,
+    draft: Option<Draft>,
+    cancelling: bool,
+    partial: Option<Partial>,
     pending: Option<String>,
     output: Output,
     ready: Arc<AtomicBool>,
@@ -79,7 +67,17 @@ impl Job {
             return Err("安全输入已开启");
         }
         let pid = foreground().ok_or("请先聚焦输入框")?;
-        let focus = focused_element(pid);
+        let focus = Focus::current(pid);
+        if focus.as_ref().is_some_and(Focus::password) {
+            return Err("请勿在密码框中使用语音输入");
+        }
+        let draft = if cfg.live_input && cfg.output == Output::Unicode {
+            focus.as_ref().and_then(Focus::draft)
+        } else {
+            None
+        };
+        let partial = draft.as_ref().map(|_| Partial::default());
+        let updates = partial.clone();
         let (send, results) = mpsc::sync_channel(1);
         let (stop, stop_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel();
@@ -99,7 +97,7 @@ impl Job {
                             tokio::select! {
                                 biased;
                                 _ = cancel_rx => Err("已取消"),
-                                answer = run(keys, resource, words, started, stop_rx) => answer,
+                                answer = run(keys, resource, words, started, stop_rx, updates) => answer,
                             }
                         })
                     });
@@ -111,6 +109,9 @@ impl Job {
         Ok(Self {
             pid,
             focus,
+            draft,
+            cancelling: false,
+            partial,
             pending: None,
             output: cfg.output,
             ready,
@@ -128,16 +129,69 @@ impl Job {
             let _ = tx.send(());
         }
     }
+    pub fn live(&self) -> bool {
+        self.draft.is_some()
+    }
+    pub fn cancel(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+        self.cancelling = true;
+        self.partial = None;
+        self.pending = None;
+        if self.draft.is_some()
+            && self.validate().is_ok()
+            && let (Some(draft), Some(focus)) = (&mut self.draft, &self.focus)
+            && draft.cancel(focus).is_ok()
+        {
+            return;
+        }
+        self.draft = None;
+    }
+    pub fn confirming(&self) -> bool {
+        self.draft.as_ref().is_some_and(Draft::waiting)
+    }
+    fn poll_draft(&mut self) -> Result<(), &'static str> {
+        self.validate()?;
+        if let (Some(draft), Some(focus)) = (&mut self.draft, &self.focus) {
+            draft.poll(focus)?;
+        }
+        Ok(())
+    }
+    fn revise(&mut self, text: &str) -> Result<(), &'static str> {
+        let (Some(draft), Some(focus)) = (&mut self.draft, &self.focus) else {
+            return Err("实时输入不可用");
+        };
+        draft.update(focus, text)
+    }
     pub fn waiting_for_release(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && !self.confirming()
     }
     pub fn poll(&mut self, finished: bool) -> Option<Result<(), &'static str>> {
+        if self.confirming() {
+            if let Err(err) = self.poll_draft() {
+                return Some(Err(err));
+            }
+            if self.confirming() {
+                return None;
+            }
+        }
+        if self.cancelling {
+            return Some(Ok(()));
+        }
         if self.pending.is_none() {
             match self.results.try_recv() {
                 Ok(Ok(text)) if finished => self.pending = Some(text),
                 Ok(Ok(_)) => return Some(Err("录音提前结束，已取消输出")),
                 Ok(Err(e)) => return Some(Err(e)),
-                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Empty) => {
+                    if let Some(text) = self.partial.as_ref().and_then(Partial::take)
+                        && let Err(err) = self.validate().and_then(|_| self.revise(&text))
+                    {
+                        return Some(Err(err));
+                    }
+                    return None;
+                }
                 Err(TryRecvError::Disconnected) => return Some(Err("识别线程已退出")),
             }
         }
@@ -145,20 +199,34 @@ impl Job {
         if self.output != Output::Copy && keyboard::modifiers_down() {
             return None;
         }
-        Some(self.deliver(self.pending.as_deref()?))
+        let text = self.pending.take()?;
+        let result = self.deliver(&text);
+        if result.is_ok() && self.confirming() {
+            self.pending = Some(text);
+            return None;
+        }
+        Some(result)
     }
-    fn deliver(&self, text: &str) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), &'static str> {
         if !Permissions::check().ready_for(true) {
             return Err("系统权限已变化");
         }
-        if self.focus.as_ref().is_some_and(|original| {
-            focused_element(self.pid)
-                .is_none_or(|current| unsafe { CFEqual(original.raw(), current.raw()) == 0 })
-        }) {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|original| !original.current_and_safe() || original.password())
+        {
             return Err("输入框已切换，已取消输出");
         }
         if secure() || foreground() != Some(self.pid) {
             return Err("输入焦点已切换，已取消输出");
+        }
+        Ok(())
+    }
+    fn deliver(&mut self, text: &str) -> Result<(), &'static str> {
+        self.validate()?;
+        if self.draft.is_some() {
+            return self.revise(text);
         }
         match self.output {
             Output::Unicode => keyboard::type_text(text),
@@ -192,6 +260,7 @@ async fn run(
     words: Vec<String>,
     ready: Arc<AtomicBool>,
     mut stop: oneshot::Receiver<()>,
+    partial: Option<Partial>,
 ) -> Outcome {
     let (tx, rx) = tokio::sync::mpsc::channel(512);
     if stop.try_recv().is_ok() {
@@ -200,7 +269,11 @@ async fn run(
     let mut recorder = Some(audio::Recorder::start(tx)?);
     ready.store(true, Ordering::Release);
     dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
-    let request = asr::transcribe(&keys, &resource, &words, rx);
+    let request = asr::transcribe(&keys, &resource, &words, rx, |text| {
+        if let Some(slot) = &partial {
+            slot.publish(text);
+        }
+    });
     tokio::pin!(request);
     let mut health = tokio::time::interval(Duration::from_millis(250));
     let mut last_count = 0;

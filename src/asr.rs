@@ -223,6 +223,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     audio: &mut Audio,
     rx: &mut Receiver<Vec<u8>>,
     hotwords: &[String],
+    mut partial: impl FnMut(&str),
 ) -> Result<String> {
     let (mut sink, mut stream) = socket.split();
     timeout(Duration::from_secs(15), sink.send(init(hotwords)))
@@ -241,8 +242,13 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 match incoming.ok_or(Failure::Network)?.map_err(map_error)? {
                     Message::Binary(b) => {
                         let (final_packet, new_text) = parse(&b)?;
-                        if new_text.is_some() {
-                            text = new_text;
+                        if let Some(next) = new_text && text.as_ref() != Some(&next) {
+                            // result_type=full: each hypothesis supersedes the
+                            // previous one, and may correct earlier words.
+                            if !final_packet && !last {
+                                partial(&next);
+                            }
+                            text = Some(next);
                         }
                         if final_packet {
                             // A server that stopped early hasn't acknowledged
@@ -293,6 +299,7 @@ pub async fn transcribe(
     resource: &str,
     words: &[String],
     mut rx: Receiver<Vec<u8>>,
+    mut partial: impl FnMut(&str),
 ) -> Result<String> {
     let mut audio = Audio::default();
     // Wait for actual input before authenticating.
@@ -305,7 +312,16 @@ pub async fn transcribe(
             sleep(Duration::from_secs(delay)).await;
         }
         let attempt = match timeout(Duration::from_secs(10), connect(keys, resource)).await {
-            Ok(Ok(socket)) => exchange(socket, &mut audio, &mut rx, words).await,
+            Ok(Ok(socket)) => {
+                exchange(socket, &mut audio, &mut rx, words, |text| {
+                    // Reconnects replay audio from the beginning. Keep the current
+                    // draft stable until a replay delivers a complete final result.
+                    if delay == 0 {
+                        partial(text);
+                    }
+                })
+                .await
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(Failure::Timeout),
         };
@@ -435,10 +451,60 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let run = async { tokio::join!(exchange(client, &mut audio, &mut rx, &words), server) };
+        let run = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &words, |_| {}),
+                server
+            )
+        };
         let (result, ()) = timeout(Duration::from_secs(3), run).await.unwrap();
         assert_eq!(result.as_deref(), Ok("完成"));
         assert_eq!(audio.data.len(), PACKET + 240);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_revisions_arrive_before_microphone_close_and_final_is_delivered_once() {
+        let (a, b) = tokio::io::duplex(65536);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut remote = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (notify, mut updates) = mpsc::unbounded_channel();
+        let mut audio = Audio::default();
+        let server = async move {
+            remote.next().await.unwrap().unwrap();
+            tx.send(vec![0; PACKET]).await.unwrap();
+            remote.next().await.unwrap().unwrap();
+            for (seq, text) in [(1, "我想卖"), (2, "我想卖"), (3, "我想买书")] {
+                remote
+                    .send(Message::Binary(reply(1, Some(seq), text, true).into()))
+                    .await
+                    .unwrap();
+                if seq != 2 {
+                    // Keep the audio sender open until the UI sees both changes.
+                    assert_eq!(updates.recv().await.as_deref(), Some(text));
+                }
+            }
+            drop(tx);
+            assert_eq!(remote.next().await.unwrap().unwrap().into_data()[1], 0x22);
+            remote
+                .send(Message::Binary(
+                    reply(3, Some(-4), "我想买书。", false).into(),
+                ))
+                .await
+                .unwrap();
+            updates
+        };
+        let run = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &[], |s| notify
+                    .send(s.to_owned())
+                    .unwrap()),
+                server
+            )
+        };
+        let (out, mut updates) = timeout(Duration::from_secs(3), run).await.unwrap();
+        assert_eq!(out.as_deref(), Ok("我想买书。"));
+        assert!(updates.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -458,7 +524,14 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let first = async { tokio::join!(exchange(client, &mut audio, &mut rx, &[]), abort) };
+        let first = async {
+            tokio::join!(
+                exchange(client, &mut audio, &mut rx, &[], |_| panic!(
+                    "premature final must not be published"
+                )),
+                abort
+            )
+        };
         let (err, ()) = timeout(Duration::from_secs(2), first).await.unwrap();
         assert_eq!(err, Err(Failure::Network));
         assert_eq!(audio.data.len(), PACKET);
@@ -480,7 +553,8 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let second = async { tokio::join!(exchange(client, &mut audio, &mut rx, &[]), replay) };
+        let second =
+            async { tokio::join!(exchange(client, &mut audio, &mut rx, &[], |_| {}), replay) };
         let (result, ()) = timeout(Duration::from_secs(2), second).await.unwrap();
         assert_eq!(result.as_deref(), Ok("complete"));
     }
@@ -493,6 +567,9 @@ mod tests {
             app_id: String::new(),
             secret: String::new(),
         };
-        assert_eq!(transcribe(&k, "", &[], rx).await, Err(Failure::NoSpeech));
+        assert_eq!(
+            transcribe(&k, "", &[], rx, |_| {}).await,
+            Err(Failure::NoSpeech)
+        );
     }
 }

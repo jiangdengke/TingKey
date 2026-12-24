@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn CGEventGetType(event: Ref) -> u32;
     fn CGEventSetTimestamp(event: Ref, ns: u64);
     fn CGEventPost(tap: u32, event: Ref);
+    fn CGEventPostToPid(pid: i32, event: Ref);
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -265,6 +266,41 @@ pub(super) fn type_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Chromium exposes writable selected text but can silently ignore AX writes.
+/// Deliver only to the original process, with the physical Command flag cleared.
+/// An empty replacement is allowed only with a verified, nonempty selection.
+pub(super) fn replace_in_process(pid: i32, text: &str) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let events = if text.is_empty() {
+        selection_delete()
+    } else {
+        unicode_events(text)
+    };
+    let Some(events) = events else { return false };
+    for event in events {
+        unsafe { CGEventPostToPid(pid, event.raw()) }
+    }
+    true
+}
+
+fn selection_delete() -> Option<Vec<Owned>> {
+    unsafe {
+        let source = Owned::take(CGEventSourceCreate(-1))?;
+        CGEventSourceSetLocalEventsSuppressionInterval(source.raw(), 0.);
+        [true, false]
+            .into_iter()
+            .map(|down| {
+                let event = Owned::take(CGEventCreateKeyboardEvent(source.raw(), 51, down))?;
+                CGEventSetFlags(event.raw(), 0);
+                CGEventSetIntegerValueField(event.raw(), USER_DATA, TAG);
+                Some(event)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +317,12 @@ mod tests {
         let text = "TingKey听键🎙测试𠮷🎛️✨";
         let events = unicode_events(text).unwrap();
         let mut recovered = String::new();
-        for pair in events.chunks_exact(2) {
+        let (pairs, remainder) = events.as_chunks::<2>();
+        assert!(
+            remainder.is_empty(),
+            "each key down must have a matching key up"
+        );
+        for pair in pairs {
             unsafe {
                 assert_eq!(CGEventGetType(pair[0].raw()), KEY_DOWN);
                 assert_eq!(CGEventGetType(pair[1].raw()), KEY_UP);

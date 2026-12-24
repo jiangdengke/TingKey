@@ -48,6 +48,13 @@ fn streaming_asr_defaults_to_v2_duration_and_respects_explicit_resources() {
 }
 
 #[test]
+fn existing_direct_configs_get_live_input_unless_disabled() {
+    assert!(Config::parse("output='unicode'").unwrap().live_input);
+    assert!(!Config::parse("live_input=false").unwrap().live_input);
+    assert!(Config::parse("live_input='true'").is_err());
+}
+
+#[test]
 fn menu_edit_preserves_comments_and_prevents_invalid_write() {
     let dir = std::env::temp_dir().join(format!("tingkey-config-test-{}", std::process::id()));
     let path = dir.join("config.toml");

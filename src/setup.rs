@@ -131,6 +131,8 @@ impl State<'_> {
                 "向豆包输入法发送语音快捷键。"
             } else if self.config.output == Output::Copy {
                 "检查焦点并处理自定义组合键。"
+            } else if self.config.output == Output::Unicode && self.config.live_input {
+                "检查光标并核对、更新本次实时输入的文字。"
             } else {
                 "检查输入焦点，把识别结果输入光标所在位置。"
             },

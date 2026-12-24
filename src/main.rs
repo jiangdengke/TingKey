@@ -47,8 +47,14 @@ fn main() -> std::process::ExitCode {
             println!("{}", platform::Permissions::check().report(asr));
             if asr {
                 println!(
-                    "火山引擎流式识别 · {} · {:?}\n无需安装豆包输入法。诊断不读取钥匙串、不录音、不联网。",
-                    cfg.resource_id, cfg.output
+                    "火山引擎流式识别 · {} · {:?} · {}\n无需安装豆包输入法。诊断不读取钥匙串、不录音、不联网。",
+                    cfg.resource_id,
+                    cfg.output,
+                    if cfg.live_input && cfg.output == tingkey::config::Output::Unicode {
+                        "支持时实时输入"
+                    } else {
+                        "识别结束后输出"
+                    }
                 );
             } else {
                 let inputs = platform::Inputs::new(mtm, paths.home);

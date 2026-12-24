@@ -56,6 +56,7 @@ Runner 执行 `bash scripts/check.sh --ci`，完成格式、Clippy、测试、re
 | `hotkey.rs`、`config.rs` | 物理键匹配、TOML 校验、保留注释的配置更新 |
 | `state_machine.rs`、`voice.rs` | 手势和会话状态、超时、版本策略和输入源选择。通过 `Bridge` 隔离平台调用 |
 | `asr.rs` | TLS WebSocket、两种鉴权、音频分包、响应解析和重连 |
+| `inline.rs`、`platform/editor.rs` | 比较整段识别结果、核对 UTF-16 范围和光标、通过辅助功能替换变化的后缀 |
 | `platform/audio.rs`、`platform/dictation.rs` | 录音回调、会话线程、焦点检查、结果交付 |
 | `platform/credentials.rs`、`platform/keyboard.rs` | 钥匙串、CGEventTap、按键和 Unicode 输出 |
 | `platform/input_source.rs`、`platform/cf.rs` | TIS 输入源、系统通知、Core Foundation 对象生命周期 |
@@ -69,7 +70,9 @@ Runner 执行 `bash scripts/check.sh --ci`，完成格式、Clippy、测试、re
 
 **本机已验证**　Apple Silicon 上执行格式检查、Clippy、单元测试、内存 WebSocket 模拟服务、断线重发、Unicode 事件构造及读回、release 打包、DMG 挂载与复制、签名校验、AppKit 菜单和引导窗口创建、关闭与再次显示。自动化测试不会向实际输入框投递按键或上传音频。
 
-**人工验证**　在一台 Apple Silicon Mac 上，使用火山引擎流式语音识别 2.0 小时版，已确认长按右 Command 录音、松手识别并输入文字的完整流程。
+**人工验证**　在一台 Apple Silicon Mac 上，0.3.1 使用火山引擎流式语音识别 2.0 小时版，已确认长按右 Command 录音、松手识别并输入文字的完整流程。实时输入分别通过了模拟流式服务、AppKit 单行和多行文本框、独立的 Electron 44.9.2 普通和富文本输入框测试。后者是外部测试目标，听键自身无需安装 Electron。
+
+0.4.1 在 Kettu 对话框中使用真实语音测试，已确认按住右 Command 时文字会随说话内容更新，松手后最终结果正常。其他应用的兼容性仍需分别验证。
 
 **仍需实机验收**　请分别验证双击免按、Esc 取消、连续短句、切换窗口、不同编辑器上屏、钥匙串授权弹窗、睡眠唤醒、权限撤销、登录自启与资源占用。兼容模式还需按豆包输入法版本验证实际切换、提交和恢复。
 

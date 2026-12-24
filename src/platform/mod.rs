@@ -2,6 +2,7 @@ pub mod audio;
 mod cf;
 pub mod credentials;
 mod dictation;
+mod editor;
 mod input_source;
 mod keyboard;
 mod permissions;
@@ -51,7 +52,14 @@ impl Bridge for System {
         }
     }
     fn cancel_recording(&mut self) {
-        self.job = None;
+        if let Some(mut job) = self.job.take() {
+            job.cancel();
+            // A deferred selection must be observed before clearing it. The
+            // recorder is already stopped and no ASR result can reach it.
+            if job.confirming() {
+                self.job = Some(job);
+            }
+        }
     }
     fn current(&self) -> Option<String> {
         self.inputs.current()

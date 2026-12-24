@@ -287,8 +287,18 @@ impl App {
             Phase::Recording if self.system.job.as_ref().is_some_and(|j| !j.started()) => {
                 ("准备麦克风", "ellipsis")
             }
+            Phase::Recording if self.system.job.as_ref().is_some_and(|job| job.live()) => {
+                if self.machine.latched() {
+                    ("免按录音中 · 实时输入，再按结束", "mic.circle.fill")
+                } else {
+                    ("录音中 · 实时输入", "mic.fill")
+                }
+            }
             Phase::Recording if self.machine.latched() => {
                 ("免按录音中，再按一次结束", "mic.circle.fill")
+            }
+            Phase::Recording if self.cfg.output == tingkey::config::Output::Unicode => {
+                ("录音中 · 松手后输入", "mic.fill")
             }
             Phase::Recording => ("录音中", "mic.fill"),
             Phase::Tail => ("正在收尾", "mic.fill"),
@@ -323,14 +333,7 @@ impl App {
         } else if self.machine.streaming() {
             let recording = self.machine.phase() != Phase::Transcribing
                 && self.system.job.as_ref().is_some_and(|job| job.started());
-            let message =
-                if recording && self.machine.phase() == Phase::Recording && !self.machine.latched()
-                {
-                    "录音中，松开结束"
-                } else {
-                    state
-                };
-            self.feedback.active(message, recording);
+            self.feedback.active(state, recording);
         } else if let Some(error) = self.machine.error {
             self.feedback.error(error, self.now());
         } else {
@@ -397,6 +400,10 @@ impl App {
         }
         if self.machine.needs_hold() {
             at = at.min(now + 500);
+        }
+        if self.system.job.as_ref().is_some_and(|j| j.confirming()) {
+            // Only while a renderer is acknowledging a specific change.
+            at = at.min(now + 24);
         }
         if self
             .system

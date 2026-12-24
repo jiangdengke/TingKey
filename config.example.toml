@@ -4,6 +4,7 @@ backend = "asr"                 # asr 直连豆包语音；ime 使用已安装�
 # 默认使用流式语音识别 2.0 小时版，请与账号已开通的资源保持一致。
 resource_id = "volc.seedasr.sauc.duration"
 output = "unicode"              # unicode 直接上屏 / paste 复制并粘贴 / copy 仅复制
+live_input = true               # 直接输入时在支持的输入框中边说边更新，关闭后松手输入
 stop_delay_ms = 180             # 松开后收齐尾音
 hotwords = []                   # 例如 ["听键", "TingKey"]，会随请求发给火山引擎
 trigger_hotkey = "RightCommand"

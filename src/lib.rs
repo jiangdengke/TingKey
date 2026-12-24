@@ -2,5 +2,6 @@
 pub mod asr;
 pub mod config;
 pub mod hotkey;
+pub mod inline;
 pub mod state_machine;
 pub mod voice;

@@ -218,11 +218,17 @@ impl RecognitionForm {
         );
         let output = choice(
             "直连输出",
-            &["直接输入（保留剪贴板）", "复制并粘贴", "仅复制"],
+            &[
+                "实时输入（支持时边说边更新）",
+                "松手后输入",
+                "复制并粘贴",
+                "仅复制",
+            ],
             match cfg.output {
-                Output::Unicode => 0,
-                Output::Paste => 1,
-                Output::Copy => 2,
+                Output::Unicode if cfg.live_input => 0,
+                Output::Unicode => 1,
+                Output::Paste => 2,
+                Output::Copy => 3,
             },
             112.,
         );
@@ -253,12 +259,13 @@ impl RecognitionForm {
     }
     fn save(&self, path: &Path) -> Result<(), String> {
         let direct = self.backend.indexOfSelectedItem() == 0;
-        let output = match self.output.indexOfSelectedItem() {
-            1 => "paste",
-            2 => "copy",
+        let selected = self.output.indexOfSelectedItem();
+        let output = match selected {
+            2 => "paste",
+            3 => "copy",
             _ => "unicode",
         };
-        let values = [
+        let mut values = vec![
             ("backend", Value::from(if direct { "asr" } else { "ime" })),
             ("output", output.into()),
             (
@@ -266,6 +273,9 @@ impl RecognitionForm {
                 self.resource.stringValue().to_string().trim().into(),
             ),
         ];
+        if selected == 0 || selected == 1 {
+            values.push(("live_input", Value::from(selected == 0)));
+        }
         let keys = Keys {
             app_id: self.app_id.stringValue().to_string().trim().to_owned(),
             secret: self.secret.stringValue().to_string().trim().to_owned(),

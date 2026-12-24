@@ -14,18 +14,78 @@ on:
         options:
           - macos-15
           - macos-26
+      verify_reuse:
+        description: "只读发布预检（验证当前提交的主分支产物，不构建、不发布）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: tingkey-macos-${{ github.event_name }}-${{ github.ref }}
+  group: tingkey-macos-${{ github.event_name }}-${{ github.ref }}-${{ inputs.verify_reuse || false }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  source:
+    name: Find verified packages for this commit
+    if: >-
+      ${{ !github.event.deleted &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && inputs.verify_reuse)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.source.outputs.mode }}
+      run_id: ${{ steps.source.outputs.run_id }}
+      ids: ${{ steps.source.outputs.ids }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check tag version and locate a trusted branch run
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-source.sh
+
+      - name: Preview cross-run download without publishing
+        if: inputs.verify_reuse && steps.source.outputs.mode == 'reuse'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run_id }}
+          artifact-ids: ${{ steps.source.outputs.ids }}
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Verify preview checksums and source identity
+        if: inputs.verify_reuse && steps.source.outputs.mode == 'reuse'
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum TingKey.dmg TingKey.zip TingKey-source.zip | diff -u SHA256SUMS.txt -
+          unzip -p TingKey-source.zip TingKey/Cargo.toml | cmp - ../Cargo.toml
+          unzip -p TingKey-source.zip TingKey/resources/Info.plist | cmp - ../resources/Info.plist
+
   build:
     name: Rust Stable · macOS arm64
-    if: ${{ !github.event.deleted }}
+    needs: source
+    # A skipped source job is normal for PRs, branches and manual builds.
+    # A failed lookup must never be mistaken for a cache miss.
+    if: >-
+      ${{ !cancelled() && !github.event.deleted &&
+        (needs.source.result == 'skipped' ||
+         (github.event_name == 'push' && github.ref_type == 'tag' &&
+          needs.source.result == 'success' && needs.source.outputs.mode == 'build')) }}
     runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 25
     outputs:
@@ -90,21 +150,32 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [source, build]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' &&
+        needs.source.result == 'success' &&
+        ((needs.source.outputs.mode == 'reuse' && needs.build.result == 'skipped' &&
+          needs.source.outputs.run_id != '' && needs.source.outputs.ids != '') ||
+         (needs.source.outputs.mode == 'build' && needs.build.result == 'success' &&
+          needs.build.outputs.commit == github.sha)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
-      # Download the actual files from this run. Do not extract the signed
-      # application ZIP or execute any project code in the publishing job.
+      # No checkout or execution of project code with the write token.
+      # A fresh tag build uses the current run's default artifact service.
       - name: Download verified packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          github-token: ${{ needs.source.outputs.mode == 'reuse' && github.token || '' }}
+          run-id: ${{ needs.source.outputs.run_id || github.run_id }}
+          artifact-ids: ${{ needs.source.outputs.ids }}
           path: dist
           merge-multiple: true
           skip-decompress: true
+          digest-mismatch: error
 
       - name: Verify assets and stage release notes
         working-directory: dist
@@ -124,11 +195,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
           if [[ "$remote_commit" != "$BUILD_COMMIT" ]]; then
             echo "::error::Tag no longer matches the verified build."
             exit 1

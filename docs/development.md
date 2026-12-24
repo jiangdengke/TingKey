@@ -35,7 +35,9 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 
 ## 常规构建用 GitHub Actions
 
-[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送正式版本标签都会触发，默认使用 `macos-15`。在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可手动运行，也可改选 `macos-26` 验证较新的系统镜像。手动运行只构建和测试。
+[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master` 都会触发，默认使用 `macos-15`。推送正式版标签时，优先复用主分支已验证的同一提交，通常只需 Linux 运行器完成发布。
+
+在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可以手动构建，或改选 `macos-26` 测试较新的系统镜像。勾选 **只读发布预检** 则只检查所选提交，找到产物后会跨运行下载四个文件、核对 SHA-256，并比对源码包中的 `Cargo.toml` 和 `Info.plist`。若缺少产物，运行摘要会说明正式打标签时需要补建。预检不会申请 macOS 运行器或创建 Release。
 
 在运行详情页的 **Artifacts** 下载所需文件，保留期为 14 天。
 
@@ -55,7 +57,7 @@ Runner 执行 `bash scripts/check.sh --ci`，检查版本一致性、格式、Cl
 只有推送 `v主版本.次版本.修订号` 格式的标签才会触发发布。标签必须匹配 `Cargo.toml` 和 `resources/Info.plist` 的版本。预发布标签、分支推送和 PR 都不会创建 Release。
 
 1. 更新版本、`Cargo.lock` 和 `CFBundleVersion`。可按[首版说明](releases/v0.4.1.md)的格式添加 `docs/releases/v版本号.md`，发布时会附在 GitHub 自动生成的更新记录之前。
-2. 在 Mac 上运行 `./scripts/check.sh`，将待发布的提交推送到 `main`。确认本地 HEAD 就是待发布提交后执行以下命令。
+2. 在 Mac 上运行 `./scripts/check.sh`，将待发布的提交推送到 `main`。确认本地 HEAD 就是待发布提交后执行以下命令。标签可以紧接着主分支推送，无需手动等构建结束。
 
 ```bash
 version="$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)"
@@ -63,7 +65,21 @@ git tag -a "v$version" -m "TingKey v$version"
 git push origin "refs/tags/v$version"
 ```
 
-3. 在 [Actions](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 查看标签对应的运行记录。macOS 构建成功后，独立发布任务会取回同一次运行的四个文件，复核 SHA-256 和标签指向，再通过 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 [Release](https://github.com/jiangdengke/TingKey/releases)。只有发布任务获得 `contents: write`，使用本次运行的 `GITHUB_TOKEN`。
+3. 在 [Actions](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 查看标签运行摘要，确认所用的构建。只有最终发布任务获得 `contents: write`。该任务不检出或执行项目代码，会复核文件摘要、SHA-256 清单及远端标签指向，再通过 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 [Release](https://github.com/jiangdengke/TingKey/releases)。
+
+### 如何避免重复构建
+
+标签任务在 Linux 上检查版本，并用完整提交 SHA [查询构建记录](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)。只接受本仓库同一工作流由 `main` 或 `master` 推送触发的成功构建，排除 PR、分叉仓库、手动运行和其他标签。
+
+| 同一提交的主分支构建 | 标签任务的处理 |
+| --- | --- |
+| 构建成功，四个文件齐全且有效 | 锁定运行 ID 和四个产物 ID，[跨运行下载](https://github.com/actions/download-artifact/blob/v8.0.2/action.yml)，跳过 macOS 构建 |
+| 正在排队或构建 | 每 15 秒复查一次。查询任务限时 50 分钟，超时即停止 |
+| 尚无记录 | 给并发推送预留 30 秒，仍无记录时补建一次 |
+| 构建失败、取消、缺少文件，或文件将在 10 分钟内过期 | 找不到其他合格构建时，由标签任务在 Mac 上完整构建一次 |
+| 查询出错、下载校验失败或标签指向改变 | 停止发布，检查日志后重试 |
+
+可运行 `bash tests/release-source.sh` 离线测试选择逻辑，需要 Bash、Cargo 和 jq。若只有发布任务失败，优先在 Actions 选择「Re-run failed jobs」，保留已通过的构建。
 
 若运行器暂时不可用，可重跑原标签的工作流。发布任务发现已有同名 Release 或草稿时会停止，避免覆盖已上传的文件。正式版的[固定下载地址](https://github.com/jiangdengke/TingKey/releases/latest/download/TingKey.dmg)始终指向标记为 Latest 的版本。
 

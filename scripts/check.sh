@@ -18,6 +18,9 @@ if [[ -n "${RELEASE_TAG:-}" ]]; then
     exit 1
   fi
 fi
+if [[ "$mode" == ci ]]; then
+  bash tests/release-source.sh
+fi
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -71,6 +74,8 @@ cmp src/asr.rs "$verify/TingKey/src/asr.rs"
 cmp src/inline.rs "$verify/TingKey/src/inline.rs"
 cmp src/platform/editor.rs "$verify/TingKey/src/platform/editor.rs"
 cmp tests/inline.rs "$verify/TingKey/tests/inline.rs"
+cmp tests/release-source.sh "$verify/TingKey/tests/release-source.sh"
+cmp scripts/release-source.sh "$verify/TingKey/scripts/release-source.sh"
 cmp src/setup.rs "$verify/TingKey/src/setup.rs"
 cmp src/setup/authorization.rs "$verify/TingKey/src/setup/authorization.rs"
 cmp src/platform/relaunch.rs "$verify/TingKey/src/platform/relaunch.rs"

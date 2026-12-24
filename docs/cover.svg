@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="332" viewBox="0 0 1240 332" role="img" aria-labelledby="title description">
+  <title id="title">TingKey 听键</title>
+  <desc id="description">按住说话，松手成字。macOS 13 及以上，Apple Silicon，Rust 与 AppKit。</desc>
+  <defs>
+    <clipPath id="edge"><rect width="1240" height="332" rx="28"/></clipPath>
+    <linearGradient id="base" x2="1" y2=".6">
+      <stop stop-color="#0a1b2c"/>
+      <stop offset="1" stop-color="#082d3c"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#1dc3b7" stop-opacity=".46"/>
+      <stop offset=".58" stop-color="#0a827f" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#0d616e" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#a1fff1" opacity=".18"/>
+    </pattern>
+    <linearGradient id="signal">
+      <stop stop-color="#39c5ce" stop-opacity="0"/>
+      <stop offset=".28" stop-color="#6bffe4"/>
+      <stop offset=".52" stop-color="#d0fffa"/>
+      <stop offset=".74" stop-color="#62ebd7"/>
+      <stop offset="1" stop-color="#179fbd" stop-opacity=".05"/>
+    </linearGradient>
+    <linearGradient id="tile" x1=".15" y1="0" x2=".8" y2="1">
+      <stop stop-color="#65f8cd"/>
+      <stop offset=".48" stop-color="#12bdb8"/>
+      <stop offset="1" stop-color="#087396"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#60999f"/>
+      <stop offset=".09" stop-color="#bde1e3"/>
+      <stop offset=".35" stop-color="#94c8ce"/>
+      <stop offset=".84" stop-color="#8dc4c9"/>
+      <stop offset="1" stop-color="#528d9d"/>
+    </linearGradient>
+    <linearGradient id="ceramic" x1=".25" y1="0" x2=".72" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".6" stop-color="#f2fdfc"/>
+      <stop offset="1" stop-color="#d0eeef"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".7" y2="1">
+      <stop stop-color="#127583"/>
+      <stop offset="1" stop-color="#082b45"/>
+    </linearGradient>
+    <filter id="shadow" x="-50%" y="-50%" width="200%" height="230%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#edge)" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+    <rect width="1240" height="332" fill="url(#base)"/>
+    <ellipse cx="942" cy="158" rx="490" ry="390" fill="url(#light)"/>
+    <rect x="608" width="632" height="332" fill="url(#dots)"/>
+    <g fill="none" stroke="#86f7df" stroke-width="1" opacity=".12">
+      <circle cx="934" cy="166" r="143"/>
+      <circle cx="934" cy="166" r="182"/>
+      <circle cx="934" cy="166" r="232"/>
+    </g>
+    <path d="M588 166H1240" fill="none" stroke="#a1fff1" stroke-opacity=".14" stroke-dasharray="2 5"/>
+    <path fill="none" stroke="url(#signal)" stroke-width="7" stroke-linecap="round"
+          d="M598 165v2 M613 164v4 M628 163v6 M643 157v18 M658 147v38 M673 154v24 M688 161v10
+             M703 148v36 M718 127v78 M733 109v114 M748 136v60 M763 151v30 M778 139v54 M793 104v124
+             M808 79v174 M823 119v94 M838 144v44 M853 129v74 M1018 154v24 M1033 135v62 M1048 105v122
+             M1063 88v156 M1078 123v86 M1093 148v36 M1108 155v22 M1123 133v66 M1138 119v94
+             M1153 140v52 M1168 156v20 M1183 151v30 M1198 159v14 M1213 163v6 M1228 165v2"/>
+    <g transform="translate(934 155) rotate(-9)">
+      <rect x="-103" y="-58" width="206" height="194" rx="42" fill="#001522" opacity=".76" filter="url(#shadow)"/>
+      <rect x="-102" y="-91" width="204" height="206" rx="42" fill="url(#rim)" stroke="#9ed6d7" stroke-width="2"/>
+      <rect x="-100" y="-96" width="200" height="190" rx="40" fill="url(#ceramic)" stroke="#fff" stroke-width="3"/>
+      <path transform="translate(0 -13) scale(.85)" fill="none" stroke="url(#ink)" stroke-width="10"
+            d="M-21 -21H-38A17 17 0 1 1 -21 -38V38A17 17 0 1 1 -38 21H38A17 17 0 1 1 21 38V-38A17 17 0 1 1 38 -21Z"/>
+      <text text-anchor="middle" y="67" fill="#315e6b" font-size="23" font-weight="500">command</text>
+    </g>
+    <g transform="translate(68 56)">
+      <rect width="68" height="68" rx="17" fill="url(#tile)" stroke="#8df9e4"/>
+      <path d="M12 22H56L58 44Q59 55 48 55H20Q9 55 10 44Z" fill="url(#rim)"/>
+      <path d="M22 13H46Q55 13 56 22L57 39Q58 49 48 49H20Q10 49 11 39L12 22Q13 13 22 13Z" fill="url(#ceramic)"/>
+      <path d="M20 29v4 M27 25v12 M34 20v22 M41 26v10 M48 29v4" stroke="url(#ink)" stroke-linecap="round" stroke-width="4.2"/>
+    </g>
+    <text x="155" y="108" font-size="53" font-weight="700" letter-spacing="-2" fill="#f3fffe">TingKey</text>
+    <text x="371" y="105" font-size="39" font-weight="500" fill="#c6e4e6">听键</text>
+    <text x="65" y="211" font-size="51" font-weight="700" fill="#f3fffe">按住说话，<tspan fill="#66efda">松手成字。</tspan></text>
+    <text x="69" y="271" font-size="23" fill="#afcbd3">macOS 13+     ·     Apple Silicon     ·     Rust + AppKit</text>
+  </g>
+</svg>

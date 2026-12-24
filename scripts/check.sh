@@ -44,6 +44,10 @@ app="$verify/TingKey.app"
 diff -qr "$app/Contents" "$installed/Contents"
 cmp config.example.toml "$app/Contents/Resources/config.example.toml"
 cmp config.example.toml "$verify/TingKey/config.example.toml"
+cmp README.md "$verify/TingKey/README.md"
+for page in docs/cover.svg docs/guide.md docs/development.md resources/Setup.png; do
+  cmp "$page" "$verify/TingKey/$page"
+done
 test -x "$app/Contents/MacOS/TingKey"
 codesign --verify --deep --strict --verbose=2 "$app"
 plutil -lint "$app/Contents/Info.plist"

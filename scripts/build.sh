@@ -35,7 +35,7 @@ mkdir -p "$stage/TingKey/.cargo" "$stage/TingKey/.github/workflows"
 cp -p .cargo/config.toml "$stage/TingKey/.cargo/"
 cp -p .github/workflows/macos.yml "$stage/TingKey/.github/workflows/"
 cp -p .gitignore README.md Cargo.toml Cargo.lock config.example.toml "$stage/TingKey/"
-cp -Rp src tests scripts resources "$stage/TingKey/"
+cp -Rp src tests scripts resources docs "$stage/TingKey/"
 ditto --norsrc -c -k --keepParent "$stage/TingKey" "$stage/TingKey-source.zip"
 (cd "$stage" && shasum -a 256 TingKey.dmg TingKey.zip TingKey-source.zip > SHA256SUMS.txt)
 # A developer can be using the previous build. Do not replace its resource

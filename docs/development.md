@@ -1,0 +1,76 @@
+[听键首页](../README.md)　/　[使用手册](guide.md)　/　**开发指南**
+
+# 开发指南
+
+[本地构建](#本机开发与联调) · [GitHub Actions](#常规构建用-github-actions) · [代码结构](#代码结构) · [验证范围](#验证范围)
+
+## 本机开发与联调
+
+需要 macOS 图形登录会话、Xcode Command Line Tools、Rust Stable、Cargo、rustfmt 和 Clippy。运行时无需安装 Rust、Python 或脚本工具。常规打包直接使用仓库中的 ICNS。修改 SVG 后可在安装了 `rsvg-convert` 的开发机执行 `./scripts/icon.sh`。
+
+```bash
+./scripts/check.sh
+open dist/TingKey.dmg
+```
+
+检查脚本执行格式、Clippy、测试、release 构建、签名和打包。随后校验 DMG 和两个 ZIP，将安装镜像只读挂载，把应用复制到临时目录，对比 ZIP 内的副本并检查签名、麦克风声明与音频输入权限，最后启动原生菜单并检查引导控件。仅打包可用 `./scripts/build.sh`。可通过 `CODE_SIGN_IDENTITY` 指定签名证书。编译测试均无需提供服务密钥。
+
+如果 `dist/TingKey.app` 正在运行，脚本会保留该副本，把新应用放到 `dist/<版本号>/TingKey.app`，具体路径会打印在构建日志中。安装镜像和 ZIP 均包含新版本。调试时请按输出路径修改下方的 `app`。
+
+```bash
+app="dist/TingKey.app/Contents/MacOS/TingKey"
+"$app" --diagnose
+"$app" --smoke-test
+"$app" --probe-tap
+tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
+```
+
+- `--diagnose` 显示权限、配置可读性和识别方式。兼容模式另显示当前输入源和豆包检测结果。不会读取钥匙串或连接服务。
+- `--smoke-test` 启动原生菜单，检查识别设置、未授权和已完成两种引导状态。不注册登录项、不安装监听、不打开麦克风、不读取凭据。可加环境变量 `TINGKEY_SETUP_PREVIEW="$PWD/target/setup.png"` 测试窗口关闭和再显示，保存模拟首次使用的引导界面。
+- `--probe-tap` 在已有权限时创建并立即释放 CGEventTap，不进入监听循环、不发键。
+- 日志在 `~/Library/Logs/TingKey/TingKey.log`，设置 `debug` 可查看状态转换。启动时若旧日志达到 1 MiB，会保留一份 `.log.1`。同一用户仅允许一个正常运行实例。
+
+## 常规构建用 GitHub Actions
+
+[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master`、推送 `v*` 标签都会触发，默认使用 `macos-15`。在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可手动运行，也可改选 `macos-26` 验证较新的系统镜像。
+
+在运行详情页的 **Artifacts** 下载所需文件，保留期为 14 天。
+
+| 文件 | 内容 |
+| --- | --- |
+| `TingKey.dmg` | 推荐。拖放安装磁盘，含应用、「应用程序」快捷方式和中文安装说明 |
+| `TingKey.zip` | 包含已做 ad-hoc 签名的 arm64 应用，解压后可安装 |
+| `TingKey-source.zip` | 包含 Rust 源码、Cargo.lock、图标、配置、脚本和工作流 |
+| `SHA256SUMS.txt` | 与本次构建的 DMG 和两个 ZIP 对应。把四个文件放在同一目录，执行 `shasum -a 256 -c SHA256SUMS.txt` 校验 |
+
+Runner 执行 `bash scripts/check.sh --ci`，完成格式、Clippy、测试、release 构建和打包。脚本会重新解压，检查签名、arm64 架构、执行权限、Info.plist 和源码包中的关键文件。使用 [upload-artifact 的单文件直传](https://github.com/actions/upload-artifact) 保留原始 ZIP，避免二次打包。工作流只有仓库读取权限，无需配置签名证书，不会自动发布 GitHub Release 或提交 Apple 公证。
+
+云端不启动菜单、不申请系统权限。真实录音、服务鉴权、菜单交互、文字上屏及输入法恢复仍需在有图形会话的 Mac 上验证。
+
+## 代码结构
+
+通过 [Just Talk 流式识别实现](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/asr.go) 和[断线处理](https://github.com/whoamihappyhacking/just-talk-go/blob/46d4613a5b160b0d24260eb17fab51013d058b99/plugins/voice/recovery.go) 核对协议，使用 Rust 独立实现。默认使用 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`、200 ms 分包和二遍识别。语音服务返回的文字不再交给其他大模型处理。听键保留原生菜单栏、右 Command 手势和默认无剪贴板输出。
+
+| 文件 | 职责 |
+| --- | --- |
+| `hotkey.rs`、`config.rs` | 物理键匹配、TOML 校验、保留注释的配置更新 |
+| `state_machine.rs`、`voice.rs` | 手势和会话状态、超时、版本策略和输入源选择。通过 `Bridge` 隔离平台调用 |
+| `asr.rs` | TLS WebSocket、两种鉴权、音频分包、响应解析和重连 |
+| `platform/audio.rs`、`platform/dictation.rs` | 录音回调、会话线程、焦点检查、结果交付 |
+| `platform/credentials.rs`、`platform/keyboard.rs` | 钥匙串、CGEventTap、按键和 Unicode 输出 |
+| `platform/input_source.rs`、`platform/cf.rs` | TIS 输入源、系统通知、Core Foundation 对象生命周期 |
+| `app.rs`、`menu.rs`、`setup.rs`、`feedback.rs`、`logging.rs` | 主线程调度、原生菜单、首次使用引导、权限检查和日志过滤 |
+
+全局键盘回调只排队手势信号，模拟事件携带防递归标记。主线程管理状态和单次定时器，录音回调通过有界通道交给每次会话专属的工作线程。开始和完成通过主队列通知菜单。取消会断开本次会话的结果接收端，旧会话无法给新会话上屏。
+
+兼容模式参考 [Doubao-Voice-Bridge](https://github.com/xubihang/Doubao-Voice-Bridge/blob/4398e01b09aee6fd2e3fc9613d01b8a9f3f61e92/Sources/DoubaoVoiceBridge/main.swift)。通过 TIS 通知和当前 ID 复查确认切换，准备期间提前松手会处理迟到的切换。检测到用户改用其他输入源后放弃恢复。
+
+## 验证范围
+
+**本机已验证**　Apple Silicon 上执行格式检查、Clippy、单元测试、内存 WebSocket 模拟服务、断线重发、Unicode 事件构造及读回、release 打包、DMG 挂载与复制、签名校验、AppKit 菜单和引导窗口创建、关闭与再次显示。自动化测试不会向实际输入框投递按键或上传音频。
+
+**人工验证**　在一台 Apple Silicon Mac 上，使用火山引擎流式语音识别 2.0 小时版，已确认长按右 Command 录音、松手识别并输入文字的完整流程。
+
+**仍需实机验收**　请分别验证双击免按、Esc 取消、连续短句、切换窗口、不同编辑器上屏、钥匙串授权弹窗、睡眠唤醒、权限撤销、登录自启与资源占用。兼容模式还需按豆包输入法版本验证实际切换、提交和恢复。
+
+[回到首页](../README.md) · [使用手册](guide.md)

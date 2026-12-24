@@ -8,6 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 GITHUB_OUTPUT="$work/out"
 GITHUB_STEP_SUMMARY="$work/summary"
+GITHUB_EVENT_NAME=push
 GITHUB_SHA=abc123
 GITHUB_SERVER_URL=https://example.invalid
 GITHUB_REPOSITORY=owner/TingKey
@@ -92,3 +93,18 @@ check_version "v$version"
 if check_version "v$version-rc" 2>/dev/null || check_version "v$version.0" 2>/dev/null ||
    check_version "v${version}0" 2>/dev/null; then exit 1; fi
 echo "ok - release tags must match the package version"
+
+# A release must ignore manual inputs even when an old build is available.
+historical=0123456789abcdef0123456789abcdef01234567
+git() { [[ "$*" == "merge-base --is-ancestor $historical $GITHUB_SHA" ]]; }
+PREVIEW_SHA=$historical
+check "ignore preview override on push" reuse "$good"
+GITHUB_EVENT_NAME=workflow_dispatch
+[[ "$(lookup_commit)" == "$historical" ]]
+echo "ok - preview a previous commit"
+PREVIEW_SHA=123456789abcdef0123456789abcdef012345678
+check "reject unrelated history" error "$good" 2>/dev/null
+PREVIEW_SHA=abc123
+check "reject abbreviated preview SHA" error "$good" 2>/dev/null
+PREVIEW_SHA=
+check "preview the current commit" reuse "$good"

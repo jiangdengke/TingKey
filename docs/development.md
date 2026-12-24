@@ -39,6 +39,8 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 
 在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可以手动构建，或改选 `macos-26` 测试较新的系统镜像。勾选 **只读发布预检** 则只检查所选提交，找到产物后会跨运行下载四个文件、核对 SHA-256，并比对源码包中的 `Cargo.toml` 和 `Info.plist`。若缺少产物，运行摘要会说明正式打标签时需要补建。预检不会申请 macOS 运行器或创建 Release。
 
+要回放历史构建，在 **回放历史构建** 填写所选分支历史中的完整提交 SHA，即可自动进入只读预检。这样可以用当前工作流检查旧包，无需重跑旧版构建。正式发布始终使用标签所指的提交。
+
 在运行详情页的 **Artifacts** 下载所需文件，保留期为 14 天。
 
 | 文件 | 内容 |

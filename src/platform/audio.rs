@@ -125,20 +125,20 @@ impl Progress {
 fn loudness(pcm: &[u8]) -> [u8; 4] {
     // 16-bit mono. Map each quarter to a perceptual scale, suppressing
     // the noise floor and saturating at about -12 dBFS.
-    let samples = pcm.len() / 2;
+    let (samples, _) = pcm.as_chunks::<2>();
     std::array::from_fn(|i| {
-        let group = &pcm[2 * (samples * i / 4)..2 * (samples * (i + 1) / 4)];
+        let group = &samples[samples.len() * i / 4..samples.len() * (i + 1) / 4];
         let power = group
-            .chunks_exact(2)
-            .map(|s| {
-                let x = i64::from(i16::from_le_bytes([s[0], s[1]]));
+            .iter()
+            .map(|&sample| {
+                let x = i64::from(i16::from_le_bytes(sample));
                 (x * x) as u64
             })
             .sum::<u64>();
         if power == 0 {
             return 0;
         }
-        let mean = power as f64 / (group.len() / 2) as f64;
+        let mean = power as f64 / group.len() as f64;
         ((mean.log10() - 4.0) * (255.0 / 3.83)).clamp(0., 255.) as u8
     })
 }
@@ -270,6 +270,7 @@ mod tests {
         assert_eq!(loudness(&[]), [0; 4]);
         assert_eq!(loudness(&[0; 3200]), [0; 4]);
         assert_eq!(loudness(&[1, 0, 1]), [0; 4]);
+        assert_eq!(loudness(&[0, 0x80, 0xff]), [0, 0, 0, 255]);
         let pcm: Vec<_> = [0_i16, 300, -2000, i16::MIN]
             .into_iter()
             .flat_map(|sample| sample.to_le_bytes().repeat(400))

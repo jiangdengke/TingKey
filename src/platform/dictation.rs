@@ -9,7 +9,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::{
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         mpsc::{self, Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -51,7 +51,7 @@ pub struct Job {
     partial: Option<Partial>,
     pending: Option<String>,
     output: Output,
-    ready: Arc<OnceLock<Instant>>,
+    progress: Arc<audio::Progress>,
     confirmed_first_text: bool,
     stop: Option<oneshot::Sender<()>>,
     cancel: Option<oneshot::Sender<()>>,
@@ -86,8 +86,8 @@ impl Job {
         let (send, results) = mpsc::sync_channel(1);
         let (stop, stop_rx) = oneshot::channel();
         let (cancel, cancel_rx) = oneshot::channel();
-        let ready = Arc::new(OnceLock::new());
-        let started = ready.clone();
+        let progress = Arc::new(audio::Progress::default());
+        let worker_progress = progress.clone();
         let resource = cfg.resource_id.clone();
         let words = cfg.hotwords.clone();
         std::thread::Builder::new()
@@ -102,7 +102,7 @@ impl Job {
                             tokio::select! {
                                 biased;
                                 _ = cancel_rx => Err("已取消"),
-                                answer = run(keys, resource, words, started, stop_rx, updates) => answer,
+                                answer = run(keys, resource, words, worker_progress, stop_rx, updates) => answer,
                             }
                         })
                     });
@@ -119,7 +119,7 @@ impl Job {
             partial,
             pending: None,
             output: cfg.output,
-            ready,
+            progress,
             confirmed_first_text: false,
             stop: Some(stop),
             cancel: Some(cancel),
@@ -128,7 +128,10 @@ impl Job {
     }
 
     pub fn started(&self) -> bool {
-        self.ready.get().is_some()
+        self.progress.started.get().is_some()
+    }
+    pub fn levels(&self) -> [u8; 4] {
+        self.progress.levels()
     }
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop.take() {
@@ -182,7 +185,7 @@ impl Job {
                 .draft
                 .as_ref()
                 .is_some_and(|d| d.has_text() && !d.waiting())
-            && let Some(start) = self.ready.get()
+            && let Some(start) = self.progress.started.get()
         {
             self.confirmed_first_text = true;
             tracing::debug!(
@@ -284,7 +287,7 @@ async fn run(
     keys: Keys,
     resource: String,
     words: Vec<String>,
-    ready: Arc<OnceLock<Instant>>,
+    progress: Arc<audio::Progress>,
     mut stop: oneshot::Receiver<()>,
     partial: Option<Partial>,
 ) -> Outcome {
@@ -292,8 +295,8 @@ async fn run(
     if stop.try_recv().is_ok() {
         return Err("录音过短");
     }
-    let mut recorder = Some(audio::Recorder::start(tx)?);
-    let _ = ready.set(Instant::now());
+    let mut recorder = Some(audio::Recorder::start(tx, progress.clone())?);
+    let _ = progress.started.set(Instant::now());
     dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
     let publish = partial.map(|slot| move |text: &str| slot.publish(text));
     let request = asr::transcribe(&keys, &resource, &words, rx, publish);

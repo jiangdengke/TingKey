@@ -43,19 +43,33 @@ unsafe extern "C" {
     fn CFRunLoopAddTimer(runloop: Ref, timer: Ref, mode: Ref);
 }
 
-/// Single pending one-shot timer. Replacing it invalidates any earlier deadline.
+/// A single main-loop timer. The UI owns a separate timer for animation so
+/// rendering a frame never polls keyboard state, permissions or the recognizer.
 #[derive(Default)]
 pub struct Timer(Option<Owned>);
 impl Timer {
     pub fn arm(&mut self, delay_ms: u64) {
-        self.cancel();
         extern "C" fn fire(_: Ref, _: Ref) {
             crate::app::wake();
         }
+        self.set(delay_ms as f64 / 1000., 0., fire);
+    }
+    pub fn animate(&mut self, enabled: bool) {
+        extern "C" fn draw(_: Ref, _: Ref) {
+            crate::app::animate();
+        }
+        if !enabled {
+            self.cancel();
+        } else if self.0.is_none() {
+            self.set(1. / 30., 1. / 30., draw);
+        }
+    }
+    fn set(&mut self, delay: f64, repeat: f64, callback: extern "C" fn(Ref, Ref)) {
+        self.cancel();
         // No callback context outlives its owner. The run loop retains the timer.
         unsafe {
-            let date = CFAbsoluteTimeGetCurrent() + delay_ms as f64 / 1000.;
-            let timer = Owned::take(CFRunLoopTimerCreate(NIL, date, 0., 0, 0, fire, NIL))
+            let date = CFAbsoluteTimeGetCurrent() + delay;
+            let timer = Owned::take(CFRunLoopTimerCreate(NIL, date, repeat, 0, 0, callback, NIL))
                 .expect("CF timer");
             CFRunLoopAddTimer(CFRunLoopGetMain(), timer.raw(), kCFRunLoopCommonModes);
             self.0 = Some(timer);

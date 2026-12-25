@@ -1,5 +1,5 @@
 //! AppKit views and target/action wiring. Native controls inherit system appearance.
-use crate::platform::credentials;
+use crate::{brand, platform::credentials};
 use objc2::{MainThreadOnly, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSImage, NSMenu, NSMenuItem, NSPopUpButton,
@@ -27,8 +27,15 @@ pub const QUIT: isize = 10;
 pub const ASR: isize = 11;
 pub const GUIDE: isize = 12;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Brand,
+    Symbol(&'static str),
+}
+
 pub struct Menu {
     item: Retained<NSStatusItem>,
+    logo: Retained<NSImage>,
     status: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
     login: Retained<NSMenuItem>,
@@ -106,6 +113,7 @@ impl Menu {
         item.setMenu(Some(&menu));
         Self {
             item,
+            logo: brand::menu_image(),
             status,
             pause,
             login,
@@ -113,15 +121,28 @@ impl Menu {
         }
     }
 
-    pub fn ready(&self) -> bool {
-        self.item.button(self.mtm).is_some()
-            && self
-                .item
-                .menu(self.mtm)
-                .is_some_and(|m| m.numberOfItems() == 17 && m.itemWithTag(GUIDE).is_some())
+    pub fn smoke(&self) -> bool {
+        self.update("就绪", Icon::Brand, false, false);
+        let Some(icon) = self.item.button(self.mtm).and_then(|button| button.image()) else {
+            return false;
+        };
+        if icon.isTemplate() || icon.size() != NSSize::new(18., 18.) {
+            return false;
+        }
+        let Some(data) = icon.TIFFRepresentation() else {
+            return false;
+        };
+        if let Some(path) = std::env::var_os("TINGKEY_MENU_PREVIEW")
+            && std::fs::write(path, data.to_vec()).is_err()
+        {
+            return false;
+        }
+        self.item
+            .menu(self.mtm)
+            .is_some_and(|m| m.numberOfItems() == 17 && m.itemWithTag(GUIDE).is_some())
     }
 
-    pub fn update(&self, state: &str, icon: &str, paused: bool, login: bool) {
+    pub fn update(&self, state: &str, icon: Icon, paused: bool, login: bool) {
         let title = ns(&format!("听键 · {state}"));
         self.status.setTitle(&title);
         self.login.setState(if login { 1 } else { 0 });
@@ -131,10 +152,16 @@ impl Menu {
             "暂停语音输入"
         }));
         if let Some(button) = self.item.button(self.mtm) {
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &ns(icon),
-                Some(&title),
-            );
+            let image = match icon {
+                Icon::Brand => {
+                    self.logo.setAccessibilityDescription(Some(&title));
+                    Some(self.logo.clone())
+                }
+                Icon::Symbol(name) => NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &ns(name),
+                    Some(&title),
+                ),
+            };
             button.setImage(image.as_deref());
             button.setTitle(&ns(if image.is_some() { "" } else { "听" }));
             button.setToolTip(Some(&title));

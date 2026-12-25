@@ -57,10 +57,20 @@ ditto -x -k dist/TingKey.zip "$verify"
 ditto -x -k dist/TingKey-source.zip "$verify"
 app="$verify/TingKey.app"
 diff -qr "$app/Contents" "$installed/Contents"
+test "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = TingKey.icns
+icon="$app/Contents/Resources/TingKey.icns"
+cmp resources/TingKey.icns "$icon"
+cmp resources/TingKey.icns "$verify/TingKey/resources/TingKey.icns"
+cmp resources/TingKey.svg "$verify/TingKey/resources/TingKey.svg"
+iconutil -c iconset -o "$verify/TingKey.iconset" "$icon"
+for size in 16 32 128 256 512; do
+  test -s "$verify/TingKey.iconset/icon_${size}x${size}.png"
+  test -s "$verify/TingKey.iconset/icon_${size}x${size}@2x.png"
+done
 cmp config.example.toml "$app/Contents/Resources/config.example.toml"
 cmp config.example.toml "$verify/TingKey/config.example.toml"
 cmp README.md "$verify/TingKey/README.md"
-for page in docs/cover.svg docs/guide.md docs/development.md resources/Setup.png; do
+for page in docs/cover.svg docs/feedback.gif docs/guide.md docs/development.md resources/Setup.png; do
   cmp "$page" "$verify/TingKey/$page"
 done
 test -x "$app/Contents/MacOS/TingKey"
@@ -80,6 +90,9 @@ cmp src/setup.rs "$verify/TingKey/src/setup.rs"
 cmp src/setup/authorization.rs "$verify/TingKey/src/setup/authorization.rs"
 cmp src/platform/relaunch.rs "$verify/TingKey/src/platform/relaunch.rs"
 cmp src/platform/audio.rs "$verify/TingKey/src/platform/audio.rs"
+cmp src/brand.rs "$verify/TingKey/src/brand.rs"
+cmp src/feedback.rs "$verify/TingKey/src/feedback.rs"
+cmp src/feedback/motion.rs "$verify/TingKey/src/feedback/motion.rs"
 cmp .github/workflows/macos.yml "$verify/TingKey/.github/workflows/macos.yml"
 cmp Cargo.lock "$verify/TingKey/Cargo.lock"
 if [[ "$mode" == ci ]]; then

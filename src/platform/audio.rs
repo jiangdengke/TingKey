@@ -5,8 +5,9 @@ use objc2_foundation::NSString;
 use std::{
     ffi::c_void,
     ptr::null_mut,
-    sync::Arc,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, OnceLock},
+    time::Instant,
 };
 use tokio::sync::mpsc::Sender;
 
@@ -88,8 +89,63 @@ unsafe extern "C" {
 }
 
 const BUFFER_BYTES: u32 = 3200;
+
+/// One recording owns one meter. The UI gets four loudness values from the
+/// latest buffer, never PCM or a history. No dispatches from the audio thread.
+#[derive(Default)]
+pub(super) struct Progress {
+    pub started: OnceLock<Instant>,
+    meter: AtomicU64,
+}
+
+impl Progress {
+    fn update(&self, pcm: &[u8]) {
+        let Some(start) = self.started.get() else {
+            return;
+        };
+        let levels = u32::from_le_bytes(loudness(pcm));
+        let ms = start.elapsed().as_millis() as u64;
+        self.meter
+            .store((ms << 32) | u64::from(levels), Ordering::Relaxed);
+    }
+    pub fn levels(&self) -> [u8; 4] {
+        let frame = self.meter.load(Ordering::Relaxed);
+        if self
+            .started
+            .get()
+            .is_some_and(|t| t.elapsed().as_millis() as u64 <= (frame >> 32) + 240)
+        {
+            (frame as u32).to_le_bytes()
+        } else {
+            [0; 4]
+        }
+    }
+}
+
+fn loudness(pcm: &[u8]) -> [u8; 4] {
+    // 16-bit mono. Map each quarter to a perceptual scale, suppressing
+    // the noise floor and saturating at about -12 dBFS.
+    let samples = pcm.len() / 2;
+    std::array::from_fn(|i| {
+        let group = &pcm[2 * (samples * i / 4)..2 * (samples * (i + 1) / 4)];
+        let power = group
+            .chunks_exact(2)
+            .map(|s| {
+                let x = i64::from(i16::from_le_bytes([s[0], s[1]]));
+                (x * x) as u64
+            })
+            .sum::<u64>();
+        if power == 0 {
+            return 0;
+        }
+        let mean = power as f64 / (group.len() / 2) as f64;
+        ((mean.log10() - 4.0) * (255.0 / 3.83)).clamp(0., 255.) as u8
+    })
+}
+
 struct Sink {
     pcm: Sender<Vec<u8>>,
+    progress: Arc<Progress>,
     closed: AtomicBool,
     fault: AtomicBool,
     packets: AtomicUsize,
@@ -115,6 +171,7 @@ extern "C" fn received(user: Ptr, queue: Ptr, raw: *mut Buffer, _: Ptr, _: u32, 
                 sink.fault.store(true, Ordering::Release);
                 return;
             }
+            sink.progress.update(chunk);
         }
         if !sink.closed.load(Ordering::Acquire)
             && AudioQueueEnqueueBuffer(queue, raw, 0, null_mut()) != 0
@@ -129,7 +186,10 @@ pub struct Recorder {
     sink: Arc<Sink>,
 }
 impl Recorder {
-    pub fn start(pcm: Sender<Vec<u8>>) -> Result<Self, &'static str> {
+    pub(super) fn start(
+        pcm: Sender<Vec<u8>>,
+        progress: Arc<Progress>,
+    ) -> Result<Self, &'static str> {
         let format = Format {
             rate: 16000.,
             format: u32::from_be_bytes(*b"lpcm"),
@@ -143,6 +203,7 @@ impl Recorder {
         };
         let sink = Arc::new(Sink {
             pcm,
+            progress,
             closed: AtomicBool::new(false),
             fault: AtomicBool::new(false),
             packets: AtomicUsize::new(0),
@@ -185,6 +246,7 @@ impl Recorder {
         self.sink.fault.load(Ordering::Acquire)
     }
 }
+
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.sink.closed.store(true, Ordering::Release);
@@ -196,5 +258,23 @@ impl Drop for Recorder {
                 std::mem::forget(self.sink.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudness_follows_pcm_and_handles_silence_and_partial_buffers() {
+        assert_eq!(loudness(&[]), [0; 4]);
+        assert_eq!(loudness(&[0; 3200]), [0; 4]);
+        assert_eq!(loudness(&[1, 0, 1]), [0; 4]);
+        let pcm: Vec<_> = [0_i16, 300, -2000, i16::MIN]
+            .into_iter()
+            .flat_map(|sample| sample.to_le_bytes().repeat(400))
+            .collect();
+        let [a, b, c, d] = loudness(&pcm);
+        assert!(a == 0 && a < b && b < c && c < d && d == 255);
     }
 }

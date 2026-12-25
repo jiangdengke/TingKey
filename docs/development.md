@@ -27,7 +27,8 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 ```
 
 - `--diagnose` 显示权限、配置可读性和识别方式。兼容模式另显示当前输入源和豆包检测结果。不会读取钥匙串或连接服务。
-- `--smoke-test` 启动原生菜单，检查识别设置、首次授权、等待确认、重开后仍未生效和就绪状态。不注册登录项、不安装监听、不打开麦克风、不读取凭据。可加环境变量 `TINGKEY_SETUP_PREVIEW="$PWD/target/setup.png"` 测试窗口关闭和再显示，保存模拟引导界面。`TINGKEY_SETUP_STAGE` 可选 `initial`（默认）、`restart`、`repair` 或 `ready`。
+- `--smoke-test` 启动原生菜单，检查识别设置、首次授权、等待确认、重开后仍未生效和就绪状态。不注册登录项、不安装监听、不打开麦克风、不读取凭据。可加环境变量 `TINGKEY_SETUP_PREVIEW="$PWD/target/setup.png"` 测试窗口关闭和再显示，保存模拟引导界面。`TINGKEY_SETUP_STAGE` 可选 `initial`（默认）、`restart`、`repair` 或 `ready`。加上 `TINGKEY_MENU_PREVIEW="$PWD/target/menu.tiff"` 可导出菜单栏就绪图标。
+- 修改 `resources/TingKey.svg` 后运行 `bash scripts/icon.sh` 生成 `resources/TingKey.icns`，需要 `librsvg` 的 `rsvg-convert`。常规打包直接使用仓库里的 ICNS。菜单栏和录音浮窗共用 `src/brand.rs` 里的配色。
 - `--probe-tap` 在已有权限时创建并立即释放 CGEventTap，不进入监听循环、不发键。
 - `--probe-editor` 运行后有 5 秒时间切到目标应用、把光标放进输入框。它使用与正式录音相同的控件预检，报告写入方式或未通过的原因，不读输入内容、不发键、不录音、不联网。预检通过后仍需试说，确认控件会响应和正确回报文字变化。命令行进程的辅助功能权限可能和已安装的听键不同。
 - 日志在 `~/Library/Logs/TingKey/TingKey.log`，设置 `debug` 可查看状态转换。启动时若旧日志达到 1 MiB，会保留一份 `.log.1`。同一用户仅允许一个正常运行实例。
@@ -98,7 +99,8 @@ git push origin "refs/tags/v$version"
 | `platform/audio.rs`、`platform/dictation.rs` | 录音回调、会话线程、焦点检查、结果交付 |
 | `platform/credentials.rs`、`platform/keyboard.rs` | 钥匙串、CGEventTap、按键和 Unicode 输出 |
 | `platform/input_source.rs`、`platform/cf.rs` | TIS 输入源、系统通知、Core Foundation 对象生命周期 |
-| `app.rs`、`menu.rs`、`setup.rs`、`feedback.rs`、`logging.rs` | 主线程调度、原生菜单、首次使用引导、权限检查和日志过滤 |
+| `feedback.rs`、`feedback/motion.rs` | 非激活浮窗、音量声柱和过渡动画。单独的动画计时器不驱动语音状态机，浮窗关闭时停止 |
+| `app.rs`、`menu.rs`、`setup.rs`、`logging.rs` | 主线程调度、原生菜单、首次使用引导、权限检查和日志过滤 |
 
 全局键盘回调只排队手势信号，模拟事件携带防递归标记。主线程管理状态和单次定时器，录音回调通过有界通道交给每次会话专属的工作线程。开始和完成通过主队列通知菜单。取消会断开本次会话的结果接收端，旧会话无法给新会话上屏。
 

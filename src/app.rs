@@ -1,7 +1,7 @@
 //! All AppKit, TIS and gesture state is serialized on the main run loop.
 //! The tap only filters edges and queues semantic signals; I/O runs after it returns.
 use crate::{
-    feedback::Feedback,
+    feedback::{Cue, Feedback},
     logging::Log,
     menu,
     platform::{self, Filter, Inputs, Observer, Permissions, Sender, System, Tap, Timer},
@@ -10,7 +10,8 @@ use crate::{
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSMenuItem,
-    NSWorkspace, NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
     NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
     NSWorkspaceWillSleepNotification,
 };
@@ -260,10 +261,11 @@ impl App {
         Ok(())
     }
 
-    fn status(&self) -> (&'static str, &'static str) {
-        const WARN: &str = "exclamationmark.triangle";
+    fn status(&self) -> (&'static str, menu::Icon) {
+        use menu::Icon::{Brand, Symbol};
+        const WARN: menu::Icon = Symbol("exclamationmark.triangle");
         if self.paused {
-            return ("已暂停", "pause.circle");
+            return ("已暂停", Symbol("pause.circle"));
         }
         if self.config_error {
             return ("配置错误，请检查文件", WARN);
@@ -279,7 +281,7 @@ impl App {
             return ("未找到可用的豆包输入法", WARN);
         }
         if !self.access.ready_for(self.cfg.backend == Backend::Asr) {
-            return ("需要系统权限", "lock");
+            return ("需要系统权限", Symbol("lock"));
         }
         if self.tap.is_none() {
             return ("监听未就绪", WARN);
@@ -292,27 +294,27 @@ impl App {
                 if self.login_error.is_some() {
                     return ("请检查登录项", WARN);
                 }
-                ("就绪", "waveform")
+                ("就绪", Brand)
             }
-            Phase::Armed => ("等待长按", "waveform"),
+            Phase::Armed => ("等待长按", Brand),
             Phase::Recording if self.system.job.as_ref().is_some_and(|j| !j.started()) => {
-                ("准备麦克风", "ellipsis")
+                ("准备麦克风", Symbol("ellipsis"))
             }
             Phase::Recording if self.system.job.as_ref().is_some_and(|job| job.live()) => {
                 if self.machine.latched() {
-                    ("免按录音中 · 实时输入，再按结束", "mic.circle.fill")
+                    ("免按录音中 · 实时输入，再按结束", Symbol("mic.circle.fill"))
                 } else {
-                    ("录音中 · 实时输入", "mic.fill")
+                    ("录音中 · 实时输入", Symbol("mic.fill"))
                 }
             }
             Phase::Recording if self.machine.latched() => {
-                ("免按录音中，再按一次结束", "mic.circle.fill")
+                ("免按录音中，再按一次结束", Symbol("mic.circle.fill"))
             }
             Phase::Recording if self.cfg.output == tingkey::config::Output::Unicode => {
-                ("录音中 · 松手后输入", "mic.fill")
+                ("录音中 · 松手后输入", Symbol("mic.fill"))
             }
-            Phase::Recording => ("录音中", "mic.fill"),
-            Phase::Tail => ("正在收尾", "mic.fill"),
+            Phase::Recording => ("录音中", Symbol("mic.fill")),
+            Phase::Tail => ("正在收尾", Symbol("mic.fill")),
             Phase::Transcribing
                 if self
                     .system
@@ -320,35 +322,46 @@ impl App {
                     .as_ref()
                     .is_some_and(|j| j.waiting_for_release()) =>
             {
-                ("请松开修饰键", "keyboard")
+                ("请松开修饰键", Symbol("keyboard"))
             }
-            Phase::Transcribing => ("正在识别", "ellipsis"),
-            Phase::Switching | Phase::Settling => ("正在切换输入法", "ellipsis"),
-            Phase::Gap | Phase::Warmup | Phase::StartingTap => ("准备语音输入", "ellipsis"),
+            Phase::Transcribing => ("正在识别", Symbol("ellipsis")),
+            Phase::Switching | Phase::Settling => ("正在切换输入法", Symbol("ellipsis")),
+            Phase::Gap | Phase::Warmup | Phase::StartingTap => ("准备语音输入", Symbol("ellipsis")),
             Phase::Speaking if self.machine.latched() => {
-                ("免按中，再按一次结束", "mic.circle.fill")
+                ("免按中，再按一次结束", Symbol("mic.circle.fill"))
             }
-            Phase::Speaking => ("语音键已触发", "mic.fill"),
-            Phase::StoppingTap | Phase::Committing => ("等待文字提交", "ellipsis"),
-            Phase::CancellingSwitch => ("取消中", "ellipsis"),
-            Phase::Restoring => ("正在恢复输入法", "ellipsis"),
+            Phase::Speaking => ("语音键已触发", Symbol("mic.fill")),
+            Phase::StoppingTap | Phase::Committing => ("等待文字提交", Symbol("ellipsis")),
+            Phase::CancellingSwitch => ("取消中", Symbol("ellipsis")),
+            Phase::Restoring => ("正在恢复输入法", Symbol("ellipsis")),
         }
     }
-    fn render(&self) {
+    fn render(&mut self) {
         let (state, icon) = self.status();
         if let Some(menu) = &self.menu {
             menu.update(state, icon, self.paused, self.cfg.launch_at_login);
         }
+        let now = self.now();
         if self.sleeping || self.paused || self.dialog || self.smoke {
             self.feedback.clear();
-        } else if self.machine.streaming() {
-            let recording = self.machine.phase() != Phase::Transcribing
-                && self.system.job.as_ref().is_some_and(|job| job.started());
-            self.feedback.active(state, recording);
+        } else if self.machine.streaming()
+            && let Some(job) = &self.system.job
+        {
+            let cue = match self.machine.phase() {
+                Phase::Recording if !job.started() => Cue::Starting,
+                Phase::Recording => Cue::Recording {
+                    live: job.live(),
+                    latched: self.machine.latched(),
+                    output: self.cfg.output,
+                },
+                Phase::Transcribing if job.waiting_for_release() => Cue::ReleaseKeys,
+                _ => Cue::Processing,
+            };
+            self.feedback.show(cue, now);
         } else if let Some(error) = self.machine.error {
-            self.feedback.error(error, self.now());
+            self.feedback.show(Cue::Error(error), now);
         } else {
-            self.feedback.clear();
+            self.feedback.dismiss(now);
         }
         if let Some(guide) = self.guide.as_ref().filter(|g| g.visible()) {
             guide.update(&self.setup_state());
@@ -493,6 +506,11 @@ impl App {
             .and_then(|job| job.poll(self.machine.phase() == Phase::Transcribing))
         {
             self.system.job = None;
+            // A cancelled job can finish clearing its draft asynchronously.
+            // Only a successful final delivery warrants a completion mark.
+            if result.is_ok() && self.machine.phase() == Phase::Transcribing {
+                self.feedback.show(Cue::Done(self.cfg.output), self.now());
+            }
             self.machine.asr_done(result);
         }
         if self.status() != before || self.access != access_before {
@@ -500,6 +518,13 @@ impl App {
         }
         self.schedule();
     }
+}
+
+pub fn animate() {
+    with(|a| {
+        let levels = a.system.job.as_ref().map_or([0; 4], |job| job.levels());
+        a.feedback.animate(a.now(), levels);
+    });
 }
 
 pub fn recording_changed() {
@@ -617,7 +642,7 @@ pub fn wake() {
             return Some(a.mtm);
         }
         if a.smoke {
-            let verified = a.menu.as_ref().is_some_and(menu::Menu::ready)
+            let verified = a.menu.as_ref().is_some_and(menu::Menu::smoke)
                 && menu::check_form(a.mtm, &a.cfg)
                 && a.guide.as_ref().is_some_and(|g| g.smoke(&a.cfg))
                 && a.feedback.smoke();
@@ -925,6 +950,11 @@ define_class!(
             });
         }
 
+        #[unsafe(method(displayOptionsChanged:))]
+        fn display_options_changed(&self, _notification: &NSNotification) {
+            with(|a| a.feedback.refresh_motion(a.now()));
+        }
+
         #[unsafe(method(focusChanged:))]
         fn focus_changed(&self, _notification: &NSNotification) {
             with(|a| {
@@ -949,6 +979,10 @@ impl Delegate {
         unsafe {
             for (name, selector) in [
                 (NSWorkspaceWillSleepNotification, sel!(willSleep:)),
+                (
+                    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+                    sel!(displayOptionsChanged:),
+                ),
                 (
                     NSWorkspaceSessionDidResignActiveNotification,
                     sel!(willSleep:),

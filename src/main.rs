@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod brand;
+#[cfg(target_os = "macos")]
 mod feedback;
 #[cfg(target_os = "macos")]
 mod logging;

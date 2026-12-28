@@ -2,7 +2,7 @@
 //! channel, so cancelling permanently disconnects late responses from that job.
 use super::{
     Permissions, audio,
-    editor::{Focus, foreground, secure},
+    editor::{Focus, bundle_id, foreground, secure},
     keyboard,
 };
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
@@ -71,11 +71,14 @@ impl Job {
         if focus.as_ref().is_some_and(Focus::password) {
             return Err("请勿在密码框中使用语音输入");
         }
-        let draft = if cfg.live_input && cfg.output == Output::Unicode {
+        // The frontmost process owns this session. A final-only application
+        // must never subscribe to, or write, an intermediate result.
+        let bundle = bundle_id(pid);
+        let draft = if cfg.live_input_for(bundle.as_deref()) {
             focus
                 .as_ref()
                 .ok_or("无法获取焦点控件")
-                .and_then(Focus::draft)
+                .and_then(|focus| focus.draft(bundle.as_deref()))
                 .inspect_err(|reason| tracing::debug!(reason, "实时输入不可用，松手后输入"))
                 .ok()
         } else {
@@ -160,10 +163,17 @@ impl Job {
     pub fn confirming(&self) -> bool {
         self.draft.as_ref().is_some_and(Draft::waiting)
     }
+    pub fn editor_delayed(&self) -> bool {
+        self.draft.as_ref().is_some_and(Draft::delayed)
+    }
     fn poll_draft(&mut self) -> Result<(), &'static str> {
         self.validate()?;
         if let (Some(draft), Some(focus)) = (&mut self.draft, &self.focus) {
-            draft.poll(focus)?;
+            if self.pending.is_none() && !self.cancelling {
+                draft.poll_streaming(focus)?;
+            } else {
+                draft.poll(focus)?;
+            }
         }
         Ok(())
     }
@@ -197,6 +207,17 @@ impl Job {
         result
     }
     fn poll_result(&mut self, finished: bool) -> Option<Result<(), &'static str>> {
+        // Observe recorder errors and the final result even if the editor is
+        // still catching up. An outstanding edit must not mask worker exit.
+        if !self.cancelling && self.pending.is_none() {
+            match self.results.try_recv() {
+                Ok(Ok(text)) if finished => self.pending = Some(text),
+                Ok(Ok(_)) => return Some(Err("录音提前结束，已取消输出")),
+                Ok(Err(e)) => return Some(Err(e)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Some(Err("识别线程已退出")),
+            }
+        }
         if self.confirming() {
             if let Err(err) = self.poll_draft() {
                 return Some(Err(err));
@@ -209,20 +230,12 @@ impl Job {
             return Some(Ok(()));
         }
         if self.pending.is_none() {
-            match self.results.try_recv() {
-                Ok(Ok(text)) if finished => self.pending = Some(text),
-                Ok(Ok(_)) => return Some(Err("录音提前结束，已取消输出")),
-                Ok(Err(e)) => return Some(Err(e)),
-                Err(TryRecvError::Empty) => {
-                    if let Some(text) = self.partial.as_ref().and_then(Partial::take)
-                        && let Err(err) = self.validate().and_then(|_| self.revise(&text))
-                    {
-                        return Some(Err(err));
-                    }
-                    return None;
-                }
-                Err(TryRecvError::Disconnected) => return Some(Err("识别线程已退出")),
+            if let Some(text) = self.partial.as_ref().and_then(Partial::take)
+                && let Err(err) = self.validate().and_then(|_| self.revise(&text))
+            {
+                return Some(Err(err));
             }
+            return None;
         }
         // The second press that ends hands-free mode may still be down.
         if self.output != Output::Copy && keyboard::modifiers_down() {

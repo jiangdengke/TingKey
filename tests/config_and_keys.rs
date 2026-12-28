@@ -55,6 +55,46 @@ fn existing_direct_configs_get_live_input_unless_disabled() {
 }
 
 #[test]
+fn hermes_uses_only_final_text_even_with_an_existing_config() {
+    for cfg in [
+        Config::default(),
+        Config::parse("live_input=true").unwrap(),
+        Config::parse(config::DEFAULT_TOML).unwrap(),
+    ] {
+        assert!(!cfg.live_input_for(Some("com.nousresearch.hermes")));
+        assert!(!cfg.live_input_for(Some("com.nousresearch.Hermes")));
+        assert!(cfg.live_input_for(Some("com.nousresearch.hermes.setup")));
+        assert!(cfg.live_input_for(Some("com.tencent.xinWeChat")));
+        assert!(cfg.live_input_for(Some("com.example.editor")));
+        assert!(cfg.live_input_for(None));
+    }
+}
+
+#[test]
+fn per_app_timing_never_enables_live_input_for_other_output_modes() {
+    let cfg = Config::parse("final_only_apps=['com.example.Other']").unwrap();
+    assert!(!cfg.live_input_for(Some("com.example.other")));
+    assert!(cfg.live_input_for(Some("com.nousresearch.hermes")));
+    assert!(
+        Config::parse("final_only_apps=[]")
+            .unwrap()
+            .live_input_for(Some("com.nousresearch.hermes"))
+    );
+    for setting in [
+        "output='copy'",
+        "output='paste'",
+        "live_input=false",
+        "backend='ime'",
+    ] {
+        let cfg = Config::parse(&format!("final_only_apps=[]\n{setting}")).unwrap();
+        assert!(!cfg.live_input_for(Some("com.example.Other")));
+    }
+    for invalid in ["''", "'*'", "'Hermes app'", "123"] {
+        assert!(Config::parse(&format!("final_only_apps=[{invalid}]")).is_err());
+    }
+}
+
+#[test]
 fn menu_edit_preserves_comments_and_prevents_invalid_write() {
     let dir = std::env::temp_dir().join(format!("tingkey-config-test-{}", std::process::id()));
     let path = dir.join("config.toml");

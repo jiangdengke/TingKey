@@ -17,11 +17,18 @@ mod setup;
 fn main() -> std::process::ExitCode {
     let mtm = objc2_foundation::MainThreadMarker::new().expect("macOS main thread");
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let home = std::env::home_dir().expect("home directory");
+    let paths = app::Paths::new(home);
     if args.iter().any(|arg| arg == "--probe-editor") {
+        let cfg = tingkey::config::Config::read(&paths.config).unwrap_or_default();
         println!("请在 5 秒内点入目标输入框。仅检查实时输入能力，不会读取文字或发键。");
         std::thread::sleep(std::time::Duration::from_secs(5));
-        return objc2::rc::autoreleasepool(|_| match platform::probe_editor() {
-            Ok(method) => {
+        return objc2::rc::autoreleasepool(|_| match platform::probe_editor(&cfg) {
+            Ok(None) => {
+                println!("当前配置在此应用中不使用实时输入，已跳过写入能力检查。");
+                std::process::ExitCode::SUCCESS
+            }
+            Ok(Some(method)) => {
                 println!("通过实时输入预检（{method}）。实际写入效果还需验证。");
                 std::process::ExitCode::SUCCESS
             }
@@ -31,8 +38,6 @@ fn main() -> std::process::ExitCode {
             }
         });
     }
-    let home = std::env::home_dir().expect("home directory");
-    let paths = app::Paths::new(home);
     if args.iter().any(|arg| arg == "--probe-tap") {
         if !platform::Permissions::check().ready() {
             eprintln!("权限尚未就绪，已跳过 CGEventTap 探测");

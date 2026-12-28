@@ -47,6 +47,7 @@ pub struct Draft {
     original_len: usize,
     written: String,
     pending: Option<(Pending, Instant)>,
+    delayed: bool,
     // Only the first insertion can displace an empty editor's hint.
     placeholder: Placeholder,
     cancelling: bool,
@@ -84,6 +85,7 @@ impl Draft {
             original_len: characters,
             written: String::new(),
             pending: None,
+            delayed: false,
             placeholder,
             cancelling: false,
         })
@@ -94,6 +96,9 @@ impl Draft {
     }
     pub fn waiting(&self) -> bool {
         self.pending.is_some()
+    }
+    pub fn delayed(&self) -> bool {
+        self.delayed
     }
 
     fn end(&self) -> usize {
@@ -202,7 +207,19 @@ impl Draft {
     /// Wait without blocking the main run loop. A stale selection is never
     /// treated as permission to overwrite, and a write is never repeated.
     pub fn poll(&mut self, editor: &impl Editor) -> Result<(), &'static str> {
+        self.poll_pending(editor, false)
+    }
+
+    /// While recognition is running, a slow renderer must not end capture.
+    /// Keep the outstanding operation and wait for proof that it took effect.
+    /// Final delivery and Esc still use the bounded check in `poll`.
+    pub fn poll_streaming(&mut self, editor: &impl Editor) -> Result<(), &'static str> {
+        self.poll_pending(editor, true)
+    }
+
+    fn poll_pending(&mut self, editor: &impl Editor, streaming: bool) -> Result<(), &'static str> {
         while let Some((pending, since)) = self.pending.take() {
+            let was_delayed = std::mem::take(&mut self.delayed);
             match pending {
                 Pending::Selection { from, shared, next }
                     if self.owns(editor, from..self.end()) =>
@@ -231,8 +248,17 @@ impl Draft {
                             Pending::Write => "write",
                             Pending::Selection { .. } => "selection",
                         };
-                        tracing::debug!(operation, placeholder = ?self.placeholder, "editor acknowledgement timed out");
-                        return Err(UNCONFIRMED);
+                        if !streaming || self.cancelling {
+                            tracing::debug!(operation, placeholder = ?self.placeholder, "editor acknowledgement timed out");
+                            return Err(UNCONFIRMED);
+                        }
+                        if !was_delayed {
+                            tracing::info!(
+                                operation,
+                                "editor acknowledgement delayed, continuing dictation"
+                            );
+                        }
+                        self.delayed = true;
                     }
                     self.pending = Some((pending, since));
                     break;

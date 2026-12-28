@@ -25,6 +25,7 @@ pub enum Cue {
     Starting,
     Recording {
         live: bool,
+        delayed: bool,
         latched: bool,
         output: Output,
     },
@@ -40,6 +41,7 @@ impl Cue {
             Self::Starting => (Mark::Busy, "准备麦克风", ""),
             Self::Recording {
                 live,
+                delayed,
                 latched,
                 output,
             } => {
@@ -51,6 +53,7 @@ impl Cue {
                 let badge = match output {
                     Output::Copy => "仅复制",
                     Output::Paste => "结束后粘贴",
+                    Output::Unicode if delayed => "等待输入框",
                     Output::Unicode if live => "实时输入",
                     Output::Unicode if latched => "结束后输入",
                     Output::Unicode => "松手后输入",
@@ -344,6 +347,7 @@ impl Feedback {
     pub fn smoke(&mut self) -> bool {
         let recording = Cue::Recording {
             live: true,
+            delayed: false,
             latched: false,
             output: Output::Unicode,
         };
@@ -355,6 +359,28 @@ impl Feedback {
             && self.panel.ignoresMouseEvents()
             && self.bars[1].frame().size.height > DOT
             && self.badge.frame().size.width > 20.;
+        self.show(
+            Cue::Recording {
+                live: true,
+                delayed: true,
+                latched: false,
+                output: Output::Unicode,
+            },
+            340,
+        );
+        let waiting =
+            self.mark == Mark::Listening && self.detail.stringValue().to_string() == "等待输入框";
+        self.show(
+            Cue::Recording {
+                live: false,
+                delayed: false,
+                latched: false,
+                output: Output::Unicode,
+            },
+            370,
+        );
+        let final_only =
+            self.mark == Mark::Listening && self.detail.stringValue().to_string() == "松手后输入";
         self.show(Cue::Processing, 400);
         self.show(Cue::Done(Output::Unicode), 700);
         self.expire(1250);
@@ -363,6 +389,7 @@ impl Feedback {
         self.show(
             Cue::Recording {
                 live: false,
+                delayed: false,
                 latched: true,
                 output: Output::Unicode,
             },
@@ -380,6 +407,6 @@ impl Feedback {
         self.animate(6100, [0; 4]);
         let hidden = !self.panel.isVisible() && self.deadline().is_none();
         self.clear();
-        shown && done && hidden && separated && cancelled
+        shown && waiting && final_only && done && hidden && separated && cancelled
     }
 }

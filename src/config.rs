@@ -36,6 +36,7 @@ pub struct Config {
     pub resource_id: String,
     pub output: Output,
     pub live_input: bool,
+    pub final_only_apps: Vec<String>,
     pub hotwords: Vec<String>,
     pub stop_delay_ms: u64,
     pub trigger_hotkey: String,
@@ -62,6 +63,7 @@ impl Default for Config {
             resource_id: "volc.seedasr.sauc.duration".into(),
             output: Output::Unicode,
             live_input: true,
+            final_only_apps: vec!["com.nousresearch.hermes".into()],
             hotwords: Vec::new(),
             stop_delay_ms: 180,
             trigger_hotkey: "RightCommand".into(),
@@ -84,10 +86,31 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Decide before the first partial. Replaying a whole sentence after an
+    /// unacknowledged write could duplicate text the editor already accepted.
+    pub fn live_input_for(&self, bundle_id: Option<&str>) -> bool {
+        self.backend == Backend::Asr
+            && self.output == Output::Unicode
+            && self.live_input
+            && !bundle_id.is_some_and(|id| {
+                self.final_only_apps
+                    .iter()
+                    .any(|app| app.eq_ignore_ascii_case(id))
+            })
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self =
             toml::from_str(text).map_err(|e| format!("TOML 配置错误：{}", e.message()))?;
         cfg.bindings()?;
+        if cfg.final_only_apps.iter().any(|app| {
+            app.is_empty()
+                || !app
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        }) {
+            return Err("final_only_apps 需要填写应用的完整 Bundle ID".into());
+        }
         if cfg.resource_id.is_empty()
             || cfg.resource_id.len() > 128
             || !cfg

@@ -300,6 +300,16 @@ impl App {
             Phase::Recording if self.system.job.as_ref().is_some_and(|j| !j.started()) => {
                 ("准备麦克风", Symbol("ellipsis"))
             }
+            Phase::Recording if self.system.job.as_ref().is_some_and(|j| j.editor_delayed()) => {
+                if self.machine.latched() {
+                    (
+                        "免按录音中 · 等待输入框，再按结束",
+                        Symbol("mic.circle.fill"),
+                    )
+                } else {
+                    ("录音中 · 等待输入框", Symbol("mic.fill"))
+                }
+            }
             Phase::Recording if self.system.job.as_ref().is_some_and(|job| job.live()) => {
                 if self.machine.latched() {
                     ("免按录音中 · 实时输入，再按结束", Symbol("mic.circle.fill"))
@@ -351,6 +361,7 @@ impl App {
                 Phase::Recording if !job.started() => Cue::Starting,
                 Phase::Recording => Cue::Recording {
                     live: job.live(),
+                    delayed: job.editor_delayed(),
                     latched: self.machine.latched(),
                     output: self.cfg.output,
                 },
@@ -433,9 +444,9 @@ impl App {
         if self.machine.needs_hold() {
             at = at.min(now + 500);
         }
-        if self.system.job.as_ref().is_some_and(|j| j.confirming()) {
-            // Only while a renderer is acknowledging a specific change.
-            at = at.min(now + 24);
+        if let Some(job) = self.system.job.as_ref().filter(|j| j.confirming()) {
+            // Back off once the fast acknowledgement window has elapsed.
+            at = at.min(now + if job.editor_delayed() { 200 } else { 24 });
         }
         if self
             .system

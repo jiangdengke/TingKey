@@ -140,6 +140,11 @@ pub(super) fn foreground() -> Option<i32> {
         .map(|a| a.processIdentifier())
         .filter(|pid| *pid > 0)
 }
+pub(super) fn bundle_id(pid: i32) -> Option<String> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+}
 pub(super) fn secure() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
@@ -216,7 +221,7 @@ impl Focus {
         }
         Ok(value != 0)
     }
-    pub fn draft(&self) -> Result<Draft, &'static str> {
+    pub fn draft(&self, bundle: Option<&str>) -> Result<Draft, &'static str> {
         let e = self.element.raw();
         if unsafe { AXUIElementSetMessagingTimeout(e, 0.05) } != 0 {
             return Err("无法设置输入框响应超时");
@@ -245,10 +250,7 @@ impl Focus {
                         .is_dir()
                     || frameworks.join("Chromium Framework.framework").is_dir()
             });
-        let bundle = app
-            .and_then(|a| a.bundleIdentifier())
-            .map(|s| s.to_string());
-        let method = insertion(bundle.as_deref(), multiline, chromium, || {
+        let method = insertion(bundle, multiline, chromium, || {
             self.writable(ns_string!("AXSelectedText"))
         })?;
         unsafe {
@@ -280,7 +282,7 @@ impl Focus {
 
 /// Read only control capabilities and selection geometry. This never calls
 /// matches, select or replace_selection, and never asks for AXValue.
-pub fn probe_editor() -> Result<&'static str, &'static str> {
+pub fn probe_editor(cfg: &tingkey::config::Config) -> Result<Option<&'static str>, &'static str> {
     if secure() {
         return Err("安全输入已开启");
     }
@@ -289,15 +291,19 @@ pub fn probe_editor() -> Result<&'static str, &'static str> {
     if focus.password() {
         return Err("密码框禁止语音输入");
     }
-    focus.draft()?;
+    let bundle = bundle_id(pid);
+    if !cfg.live_input_for(bundle.as_deref()) {
+        return Ok(None);
+    }
+    focus.draft(bundle.as_deref())?;
     if !focus.current_and_safe() {
         return Err("检查期间输入焦点已变化");
     }
-    Ok(match focus.insertion.get() {
+    Ok(Some(match focus.insertion.get() {
         Insertion::Native => "原生文字替换",
         Insertion::Chromium => "Chromium 定向输入",
         Insertion::WeChat => "微信多行输入框定向输入",
-    })
+    }))
 }
 
 impl Editor for Focus {

@@ -386,8 +386,52 @@ fn unacknowledged_change_times_out_without_reposting() {
     let mut d = Draft::begin(&e).unwrap();
     d.update(&e, "第一次").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(810));
+    d.poll_streaming(&e).unwrap();
+    assert!(d.delayed() && d.waiting());
     assert!(d.poll(&e).is_err());
+    assert!(!d.delayed() && !d.waiting());
     assert_eq!(e.field.text(), "");
     e.flush();
     assert_eq!(*e.field.writes.borrow(), ["第一次"]);
+}
+
+#[test]
+fn stalled_renderer_can_confirm_first_words_while_recording_continues() {
+    let mut e = Delayed::new("", 0);
+    e.empty_position = Some((9, 10));
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "今天").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(810));
+    for _ in 0..3 {
+        d.poll_streaming(&e).unwrap();
+        assert!(d.delayed() && d.waiting());
+        assert!(e.field.writes.borrow().is_empty());
+    }
+    e.flush();
+    d.poll_streaming(&e).unwrap();
+    assert!(!d.delayed() && !d.waiting());
+    d.update(&e, "今天下午开会。").unwrap();
+    e.settle(&mut d);
+    assert_eq!(e.field.text(), "今天下午开会。");
+    assert_eq!(*e.field.writes.borrow(), ["今天", "下午开会。"]);
+}
+
+#[test]
+fn late_selection_never_overwrites_a_manual_change_or_replays_a_cancelled_edit() {
+    let e = Delayed::new("原文", 2);
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "开会").unwrap();
+    e.settle(&mut d);
+    d.update(&e, "开车").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(810));
+    d.poll_streaming(&e).unwrap();
+    assert!(d.delayed() && d.waiting());
+    e.flush();
+    e.field.value.replace("原文开门".encode_utf16().collect());
+    d.poll_streaming(&e).unwrap();
+    assert!(d.delayed());
+    assert!(d.cancel(&e).is_err());
+    assert!(e.change.borrow().is_none());
+    assert_eq!(e.field.text(), "原文开门");
+    assert_eq!(*e.field.writes.borrow(), ["开会"]);
 }

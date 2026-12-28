@@ -10,10 +10,10 @@ on:
       runner:
         description: Apple Silicon runner image
         type: choice
-        default: macos-15
+        default: macos-26
         options:
-          - macos-15
           - macos-26
+          - macos-15
       verify_reuse:
         description: "只读发布预检（验证当前提交的主分支产物，不构建、不发布）"
         type: boolean
@@ -96,7 +96,12 @@ jobs:
         (needs.source.result == 'skipped' ||
          (github.event_name == 'push' && github.ref_type == 'tag' &&
           needs.source.result == 'success' && needs.source.outputs.mode == 'build')) }}
-    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-15' }}
+    # A rerun can use the other hosted image without starting a second job.
+    # Manual runs always honor the explicitly selected image.
+    runs-on: >-
+      ${{ (inputs.runner == 'macos-15' ||
+           (github.event_name != 'workflow_dispatch' && github.run_attempt > 1))
+          && 'macos-15' || 'macos-26' }}
     timeout-minutes: 25
     outputs:
       commit: ${{ steps.source.outputs.commit }}

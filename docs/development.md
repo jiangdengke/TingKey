@@ -36,9 +36,9 @@ tail -f "$HOME/Library/Logs/TingKey/TingKey.log"
 
 ## 常规构建用 GitHub Actions
 
-[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master` 都会触发，默认使用 `macos-15`。推送正式版标签时，优先复用主分支已验证的同一提交，通常只需 Linux 运行器完成发布。
+[macos.yml](../.github/workflows/macos.yml) 在 GitHub 托管的 [Apple Silicon runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 上使用 Rust Stable 构建。提交 PR、推送到 `main` 或 `master` 都会触发。自动构建首次使用 `macos-26`，如果 GitHub 无法分配机器，可在该次运行中选择「Re-run failed jobs」，重试时会用 `macos-15`。每次只请求一台 Mac。推送正式版标签时，优先复用主分支已验证的同一提交，通常只需 Linux 运行器完成发布。
 
-在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可以手动构建，或改选 `macos-26` 测试较新的系统镜像。勾选 **只读发布预检** 则只检查所选提交，找到产物后会跨运行下载四个文件、核对 SHA-256，并比对源码包中的 `Cargo.toml` 和 `Info.plist`。若缺少产物，运行摘要会说明正式打标签时需要补建。预检不会申请 macOS 运行器或创建 Release。
+在 [Actions → Build TingKey for macOS](https://github.com/jiangdengke/TingKey/actions/workflows/macos.yml) 选择「Run workflow」可以手动构建。手动构建和重试都使用所选镜像。勾选 **只读发布预检** 则只检查所选提交，找到产物后会跨运行下载四个文件、核对 SHA-256，并比对源码包中的 `Cargo.toml` 和 `Info.plist`。若缺少产物，运行摘要会说明正式打标签时需要补建。预检不会申请 macOS 运行器或创建 Release。
 
 要回放历史构建，在 **回放历史构建** 填写所选分支历史中的完整提交 SHA，即可自动进入只读预检。这样可以用当前工作流检查旧包，无需重跑旧版构建。正式发布始终使用标签所指的提交。
 

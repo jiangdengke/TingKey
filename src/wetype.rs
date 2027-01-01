@@ -213,7 +213,7 @@ fn aes_encrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + pad);
     out.extend_from_slice(data);
     out.resize(data.len() + pad, pad as u8);
-    for block in out.chunks_exact_mut(16) {
+    for block in out.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(block.into());
     }
     out
@@ -225,7 +225,7 @@ fn aes_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     }
     let cipher = Aes256::new_from_slice(key).map_err(|_| Failure::Protocol)?;
     let mut out = data.to_vec();
-    for block in out.chunks_exact_mut(16) {
+    for block in out.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(block.into());
     }
     let pad = usize::from(*out.last().ok_or(Failure::Protocol)?);
@@ -600,8 +600,10 @@ fn encode_frame(encoder: &mut OpusEncoder, pcm: &[u8]) -> Result<Vec<u8>> {
     let n = pcm.len().min(PACKET);
     padded[..n].copy_from_slice(&pcm[..n]);
     let samples: Vec<i16> = padded
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect();
     encoder.encode(&samples)
 }

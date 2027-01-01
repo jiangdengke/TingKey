@@ -1,2 +1,4 @@
 [env]
 MACOSX_DEPLOYMENT_TARGET = "13.0"
+# audiopus_sys bundles libopus with an old cmake_minimum_required; CMake 4 needs this.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

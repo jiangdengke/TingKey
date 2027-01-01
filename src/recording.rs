@@ -149,7 +149,7 @@ mod tests {
         assert_eq!(attempts, [0, 1, 3, 7, 15]);
         let data = result.unwrap();
         assert_eq!(data.len(), 180 * 3200);
-        for (i, chunk) in data.chunks_exact(3200).enumerate() {
+        for (i, chunk) in data.as_chunks::<3200>().0.iter().enumerate() {
             assert!(chunk.iter().all(|&n| n == i as u8));
         }
     }
@@ -229,7 +229,7 @@ mod tests {
         result.unwrap();
         assert!(audio.done);
         assert_eq!(audio.data.len(), 600 * 3200);
-        for (i, chunk) in audio.data.chunks_exact(3200).enumerate() {
+        for (i, chunk) in audio.data.as_chunks::<3200>().0.iter().enumerate() {
             assert!(chunk.iter().all(|&byte| byte == i as u8));
         }
     }

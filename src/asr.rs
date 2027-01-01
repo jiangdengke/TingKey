@@ -483,7 +483,7 @@ mod tests {
                 }
             }
             assert_eq!(received.len(), 5 * LIVE_PACKET);
-            for (i, bytes) in received.chunks_exact(LIVE_PACKET).enumerate() {
+            for (i, bytes) in received.as_chunks::<LIVE_PACKET>().0.iter().enumerate() {
                 assert!(bytes.iter().all(|&b| b == i as u8 + 1));
             }
             remote

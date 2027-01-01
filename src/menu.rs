@@ -267,16 +267,16 @@ impl RecognitionForm {
             },
             112.,
         );
-        label("资源 ID", 77.);
+        label("豆包资源 ID", 77.);
         let resource = NSTextField::textFieldWithString(&ns(&cfg.resource_id), mtm);
         resource.setFrame(rect(101., 77., 280., 24.));
         view.addSubview(&resource);
-        label("App ID", 42.);
+        label("豆包 App ID", 42.);
         let app_id = NSTextField::textFieldWithString(ns_string!(""), mtm);
         app_id.setFrame(rect(101., 42., 280., 24.));
         app_id.setPlaceholderString(Some(ns_string!("新版 API Key 请留空")));
         view.addSubview(&app_id);
-        label("密钥", 7.);
+        label("豆包密钥", 7.);
         let secret = NSSecureTextField::initWithFrame(
             NSSecureTextField::alloc(mtm),
             rect(101., 7., 280., 24.),
@@ -294,7 +294,7 @@ impl RecognitionForm {
     }
     fn save(&self, path: &Path) -> Result<(), String> {
         let mode = self.backend.indexOfSelectedItem();
-        let direct = mode == 0;
+        let volcengine = mode == 0;
         let selected = self.output.indexOfSelectedItem();
         let output = match selected {
             2 => "paste",
@@ -304,16 +304,16 @@ impl RecognitionForm {
         let backend = match mode {
             0 => "asr",
             1 => "ime",
-            _ => "wetype",
+            2 => "wetype",
+            _ => return Err("请选择识别方式".into()),
         };
-        let mut values = vec![
-            ("backend", Value::from(backend)),
-            ("output", output.into()),
-            (
+        let mut values = vec![("backend", Value::from(backend)), ("output", output.into())];
+        if volcengine {
+            values.push((
                 "resource_id",
                 self.resource.stringValue().to_string().trim().into(),
-            ),
-        ];
+            ));
+        }
         if selected == 0 || selected == 1 {
             values.push(("live_input", Value::from(selected == 0)));
         }
@@ -321,7 +321,7 @@ impl RecognitionForm {
             app_id: self.app_id.stringValue().to_string().trim().to_owned(),
             secret: self.secret.stringValue().to_string().trim().to_owned(),
         };
-        let replace = direct && (!keys.app_id.is_empty() || !keys.secret.is_empty());
+        let replace = volcengine && (!keys.app_id.is_empty() || !keys.secret.is_empty());
         if replace && !keys.valid() {
             return Err(
                 "请填写有效的密钥。使用旧版凭据时需同时填写 App ID 和 Access Token。".into(),
@@ -342,20 +342,20 @@ pub fn recognition(mtm: MainThreadMarker, cfg: &Config, path: &Path) -> Option<R
     let alert = dialog(
         mtm,
         "语音识别设置",
-        "直连豆包语音会把录音和热词发送到火山引擎，可能产生费用。使用已开通的资源 ID 和 API Key，或旧版 App ID 与 Access Token。凭据保存在钥匙串，两项留空保留原值。\n\n兼容模式仅需安装并启用豆包输入法。微信输入法直连使用微信输入法识别服务，无需登录，也无需安装输入法。",
+        "豆包直连会把录音和热词发送到火山引擎，可能产生费用。请填写资源 ID 和 API Key，或旧版 App ID 与 Access Token。凭据保存在钥匙串，两项留空保留原值。\n\n微信直连会把录音发送到微信输入法识别服务，无需安装输入法或填写密钥。兼容模式由已安装并启用的豆包输入法录音。切换到这两种方式时，豆包直连设置保持不变。",
     );
     let form = RecognitionForm::new(mtm, cfg);
     alert.setAccessoryView(Some(&form.view));
     alert.addButtonWithTitle(ns_string!("保存"));
     alert.addButtonWithTitle(ns_string!("取消"));
-    alert.addButtonWithTitle(ns_string!("移除凭据…"));
+    alert.addButtonWithTitle(ns_string!("移除豆包凭据…"));
     match alert.runModal() - NSAlertFirstButtonReturn {
         0 => Some(form.save(path)),
         2 => {
             let confirm = dialog(
                 mtm,
-                "移除识别凭据？",
-                "这会从本机钥匙串中删除听键保存的凭据。直连模式需要重新填写密钥。",
+                "移除豆包识别凭据？",
+                "这会从本机钥匙串中删除听键保存的火山引擎凭据。下次使用豆包直连时需要重新填写密钥。微信输入法直连和兼容模式不受影响。",
             );
             confirm.addButtonWithTitle(ns_string!("取消"));
             confirm.addButtonWithTitle(ns_string!("移除"));
@@ -366,11 +366,22 @@ pub fn recognition(mtm: MainThreadMarker, cfg: &Config, path: &Path) -> Option<R
 }
 
 pub fn check_form(mtm: MainThreadMarker, cfg: &Config) -> bool {
-    let form = RecognitionForm::new(mtm, cfg);
-    form.backend.indexOfSelectedItem() == 0
-        && form.output.indexOfSelectedItem() == 0
-        && form.resource.stringValue().to_string() == cfg.resource_id
-        && form.secret.stringValue().is_empty()
+    [Backend::Asr, Backend::Ime, Backend::Wetype]
+        .into_iter()
+        .enumerate()
+        .all(|(index, backend)| {
+            let form = RecognitionForm::new(
+                mtm,
+                &Config {
+                    backend,
+                    ..cfg.clone()
+                },
+            );
+            form.backend.indexOfSelectedItem() == index as isize
+                && form.output.indexOfSelectedItem() == 0
+                && form.resource.stringValue().to_string() == cfg.resource_id
+                && form.secret.stringValue().is_empty()
+        })
 }
 pub fn shortcuts(mtm: MainThreadMarker, cfg: &Config) -> Option<Vec<(&'static str, Value)>> {
     let alert = dialog(

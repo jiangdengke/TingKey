@@ -270,6 +270,22 @@ impl Draft {
         Ok(())
     }
 
+    /// End without applying a pending correction. If its selection has
+    /// landed, collapse only our own range so typing won't overwrite it.
+    pub fn preserve(mut self, editor: &impl Editor) -> bool {
+        if !self.has_text() {
+            return false;
+        }
+        if let Some((Pending::Selection { from, .. }, _)) = self.pending.take() {
+            let end = self.end();
+            if self.owns(editor, from..end) {
+                editor.select(end..end);
+                return true;
+            }
+        }
+        self.confirmed(editor)
+    }
+
     pub fn cancel(&mut self, editor: &impl Editor) -> Result<(), &'static str> {
         self.cancelling = true;
         if self.waiting() {

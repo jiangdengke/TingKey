@@ -81,6 +81,8 @@ codesign -d --entitlements - --xml "$app" > "$verify/entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$verify/entitlements.plist")" = true
 cmp resources/TingKey.entitlements "$verify/TingKey/resources/TingKey.entitlements"
 cmp src/asr.rs "$verify/TingKey/src/asr.rs"
+cmp src/recording.rs "$verify/TingKey/src/recording.rs"
+cmp src/wetype.rs "$verify/TingKey/src/wetype.rs"
 cmp src/inline.rs "$verify/TingKey/src/inline.rs"
 cmp src/platform/editor.rs "$verify/TingKey/src/platform/editor.rs"
 cmp tests/inline.rs "$verify/TingKey/tests/inline.rs"

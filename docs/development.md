@@ -94,7 +94,8 @@ git push origin "refs/tags/v$version"
 | --- | --- |
 | `hotkey.rs`、`config.rs` | 物理键匹配、TOML 校验、保留注释的配置更新 |
 | `state_machine.rs`、`voice.rs` | 手势和会话状态、超时、版本策略和输入源选择。通过 `Bridge` 隔离平台调用 |
-| `asr.rs` | TLS WebSocket、两种鉴权、音频分包、响应解析和重连 |
+| `recording.rs` | 两种直连方式共用的录音缓存和重试逻辑，录音中持续接收麦克风数据，停止后单独计算重试次数 |
+| `asr.rs`、`wetype.rs` | 分别处理豆包和微信输入法直连的连接建立、音频分包、响应解析和可重试错误分类 |
 | `inline.rs`、`platform/editor.rs` | 比较整段识别结果、核对 UTF-16 范围和光标、通过辅助功能替换变化的后缀 |
 | `platform/audio.rs`、`platform/dictation.rs` | 录音回调、会话线程、焦点检查、结果交付 |
 | `platform/credentials.rs`、`platform/keyboard.rs` | 钥匙串、CGEventTap、按键和 Unicode 输出 |

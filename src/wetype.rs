@@ -4,18 +4,18 @@
 //! multiplexed WebSocket (`Sec-WebSocket-Protocol: wxws_pb`). Every request and
 //! reply is a protobuf tunnel envelope; bodies are AES-256-ECB encrypted and
 //! optionally Snappy compressed.
+use crate::recording::{Audio, CaptureError, recognize};
 use aes::Aes256;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use futures_util::{SinkExt, StreamExt};
 use md5::Md5;
 use rand::Rng;
 use sha2::{Digest, Sha256};
-use std::future::Future;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::Receiver;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, client::IntoClientRequest, http::HeaderValue,
     protocol::WebSocketConfig,
@@ -36,8 +36,8 @@ const TID_UIN: u64 = 2_147_483_645;
 /// 16 kHz mono s16le, 20 ms.
 const PACKET: usize = 640;
 const FRAMES_PER_CHUNK: usize = 5;
+const CHUNK_PCM: usize = PACKET * FRAMES_PER_CHUNK;
 const MAX_RESULT: usize = 8 * 1024 * 1024;
-const LIMIT: usize = 32_000 * 301;
 const FINAL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,11 +64,20 @@ impl Failure {
             Self::Timeout => "等待语音服务超时",
         }
     }
-    fn retry(self) -> bool {
+    pub(crate) fn retry(self) -> bool {
         matches!(
             self,
             Self::Network | Self::Service | Self::Session | Self::Timeout
         )
+    }
+}
+
+impl From<CaptureError> for Failure {
+    fn from(error: CaptureError) -> Self {
+        match error {
+            CaptureError::NoSpeech => Self::NoSpeech,
+            CaptureError::Overrun => Self::Overrun,
+        }
     }
 }
 
@@ -249,6 +258,11 @@ fn compress(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decompress(data: &[u8]) -> Result<Vec<u8>> {
+    // The WebSocket limit applies to the compressed form only. Check the
+    // decoded size before the decoder allocates its output buffer.
+    if snap::raw::decompress_len(data).map_err(|_| Failure::Protocol)? > MAX_RESULT {
+        return Err(Failure::Protocol);
+    }
     snap::raw::Decoder::new()
         .decompress_vec(data)
         .map_err(|_| Failure::Protocol)
@@ -599,13 +613,21 @@ fn encode_frame(encoder: &mut OpusEncoder, pcm: &[u8]) -> Result<Vec<u8>> {
     let mut padded = [0u8; PACKET];
     let n = pcm.len().min(PACKET);
     padded[..n].copy_from_slice(&pcm[..n]);
-    let samples: Vec<i16> = padded
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| i16::from_le_bytes(*pair))
-        .collect();
+    let samples: [i16; PACKET / 2] =
+        std::array::from_fn(|i| i16::from_le_bytes([padded[2 * i], padded[2 * i + 1]]));
     encoder.encode(&samples)
+}
+
+/// Each connection starts at offset zero. Even after capture has ended,
+/// replay full chunks first, then one short (possibly empty) tail.
+fn next_chunk(audio: &Audio, offset: usize) -> Option<(std::ops::Range<usize>, bool)> {
+    if audio.data.len() - offset >= CHUNK_PCM {
+        Some((offset..offset + CHUNK_PCM, false))
+    } else if audio.done {
+        Some((offset..audio.data.len(), true))
+    } else {
+        None
+    }
 }
 
 fn build_chunk(total: &mut u64, first: bool, frames: &[Vec<u8>]) -> Vec<u8> {
@@ -703,22 +725,6 @@ fn parse_result(plain: &[u8]) -> Result<(bool, Option<String>)> {
     Ok((end, text))
 }
 
-#[derive(Default)]
-struct Audio {
-    data: Vec<u8>,
-    done: bool,
-}
-impl Audio {
-    async fn next(&mut self, rx: &mut Receiver<Vec<u8>>) -> Result<()> {
-        match rx.recv().await {
-            Some(pcm) if pcm.len() + self.data.len() <= LIMIT => self.data.extend(pcm),
-            Some(_) => return Err(Failure::Overrun),
-            None => self.done = true,
-        }
-        Ok(())
-    }
-}
-
 /// Keep one publisher across retries. Replayed audio initially describes only
 /// the start of the sentence. Do not replace a longer draft with that prefix.
 struct Updates<F> {
@@ -763,14 +769,15 @@ async fn exchange(
     updates: &mut Updates<impl FnMut(&str)>,
 ) -> Result<String> {
     updates.catch_up = updates.shown;
-    let session = timeout(IO_TIMEOUT, handshake(&mut socket))
-        .await
+    let session = audio
+        .during(rx, timeout(IO_TIMEOUT, handshake(&mut socket)))
+        .await?
         .map_err(|_| Failure::Timeout)??;
     let (mut sink, mut stream) = socket.split();
     let mut encoder = OpusEncoder::new()?;
     let voice_id = rand_digits(25);
     let mut encoded = 0usize;
-    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut frames = Vec::with_capacity(FRAMES_PER_CHUNK);
     let mut seq = 0u64;
     let mut total = 0u64;
     let mut task = 0u64;
@@ -778,9 +785,12 @@ async fn exchange(
     let mut text: Option<String> = None;
     let mut poll_at = tokio::time::Instant::now();
     let mut deadline = tokio::time::Instant::now();
-    let chunk_pcm = PACKET * FRAMES_PER_CHUNK;
     loop {
-        let send_ready = !sent_end && (audio.data.len() - encoded >= chunk_pcm || audio.done);
+        let next = if sent_end {
+            None
+        } else {
+            next_chunk(audio, encoded)
+        };
         tokio::select! {
             incoming = stream.next() => {
                 let message = incoming.ok_or(Failure::Network)?.map_err(map_error)?;
@@ -806,8 +816,8 @@ async fn exchange(
                         }
                     }
                     Message::Ping(_) => {
-                        timeout(IO_TIMEOUT, sink.flush())
-                            .await.map_err(|_| Failure::Timeout)?.map_err(map_error)?;
+                        audio.during(rx, timeout(IO_TIMEOUT, sink.flush()))
+                            .await?.map_err(|_| Failure::Timeout)?.map_err(map_error)?;
                     }
                     Message::Close(_) => return Err(Failure::Network),
                     _ => {}
@@ -827,81 +837,40 @@ async fn exchange(
                 ).await?;
                 poll_at = tokio::time::Instant::now() + POLL_INTERVAL;
             }
-            _ = std::future::ready(()), if send_ready => {
-                if audio.done {
-                    while encoded < audio.data.len() {
-                        let end = (encoded + PACKET).min(audio.data.len());
-                        frames.push(encode_frame(&mut encoder, &audio.data[encoded..end])?);
-                        encoded = end;
-                    }
-                    seq += 1;
-                    let chunk = build_chunk(&mut total, seq == 1, &frames);
-                    frames.clear();
-                    task += 1;
-                    send_voice(
-                        &mut sink,
-                        &session,
-                        task,
-                        &Voice { id: &voice_id, seq, total, is_end: true },
-                        Some(&chunk),
-                    ).await?;
+            Some((range, last)) = std::future::ready(next) => {
+                encoded = range.end;
+                for pcm in audio.data[range].chunks(PACKET) {
+                    frames.push(encode_frame(&mut encoder, pcm)?);
+                }
+                seq += 1;
+                let chunk = build_chunk(&mut total, seq == 1, &frames);
+                frames.clear();
+                task += 1;
+                let voice = Voice { id: &voice_id, seq, total, is_end: last };
+                audio.during(rx, send_voice(&mut sink, &session, task, &voice, Some(&chunk))).await??;
+                if last {
                     sent_end = true;
                     let now = tokio::time::Instant::now();
                     poll_at = now + POLL_INTERVAL;
                     deadline = now + FINAL_TIMEOUT;
-                } else {
-                    while frames.len() < FRAMES_PER_CHUNK && encoded + PACKET <= audio.data.len() {
-                        frames.push(encode_frame(&mut encoder, &audio.data[encoded..encoded + PACKET])?);
-                        encoded += PACKET;
-                    }
-                    seq += 1;
-                    let chunk = build_chunk(&mut total, seq == 1, &frames);
-                    frames.clear();
-                    task += 1;
-                    send_voice(
-                        &mut sink,
-                        &session,
-                        task,
-                        &Voice { id: &voice_id, seq, total, is_end: false },
-                        Some(&chunk),
-                    ).await?;
                 }
             }
-            result = audio.next(rx), if !audio.done && !send_ready => result?,
+            result = audio.next(rx), if !audio.done => result?,
         }
     }
-}
-
-// Called only after AudioQueueStart. Overlap DNS and TCP with the first
-// microphone buffer. Never open a session without PCM.
-async fn prepare<S>(
-    audio: &mut Audio,
-    rx: &mut Receiver<Vec<u8>>,
-    dial: impl Future<Output = Result<S>>,
-) -> Result<S> {
-    let first = async {
-        while audio.data.is_empty() && !audio.done {
-            audio.next(rx).await?;
-        }
-        if audio.data.is_empty() {
-            return Err(Failure::NoSpeech);
-        }
-        Ok(())
-    };
-    let ((), socket) = tokio::try_join!(biased; first, dial)?;
-    Ok(socket)
 }
 
 async fn connect(
     audio: &mut Audio,
     rx: &mut Receiver<Vec<u8>>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-    let socket = prepare(audio, rx, async {
-        TcpStream::connect((HOST, 443))
-            .await
-            .map_err(|_| Failure::Network)
-    })
-    .await?;
+    let socket = audio
+        .prepare(rx, async {
+            TcpStream::connect((HOST, 443))
+                .await
+                .map_err(|_| Failure::Network)
+        })
+        .await?;
     socket.set_nodelay(true).map_err(|_| Failure::Network)?;
     let mut req = format!("wss://{HOST}/")
         .into_client_request()
@@ -913,34 +882,28 @@ async fn connect(
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_RESULT))
         .max_frame_size(Some(MAX_RESULT));
-    let (ws, _) = client_async_tls_with_config(req, socket, Some(config), None)
-        .await
+    let (ws, _) = audio
+        .during(
+            rx,
+            client_async_tls_with_config(req, socket, Some(config), None),
+        )
+        .await?
         .map_err(map_error)?;
     Ok(ws)
 }
 
 pub async fn transcribe(
-    mut rx: Receiver<Vec<u8>>,
+    rx: Receiver<Vec<u8>>,
     partial: Option<impl FnMut(&str)>,
 ) -> Result<String> {
-    let mut audio = Audio::default();
     let mut updates = Updates::new(partial);
-    for delay in [0, 1, 2, 4] {
-        if delay != 0 {
-            tracing::debug!(retry_delay_s = delay, "WeType reconnect");
-            sleep(Duration::from_secs(delay)).await;
-        }
-        let attempt = match timeout(Duration::from_secs(10), connect(&mut audio, &mut rx)).await {
-            Ok(Ok(socket)) => exchange(socket, &mut audio, &mut rx, &mut updates).await,
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(Failure::Timeout),
-        };
-        match attempt {
-            Err(e) if e.retry() && delay != 4 => continue,
-            answer => return answer,
-        }
-    }
-    Err(Failure::Network)
+    recognize(rx, Failure::retry, async |audio, rx| {
+        let socket = timeout(Duration::from_secs(10), connect(audio, rx))
+            .await
+            .map_err(|_| Failure::Timeout)??;
+        exchange(socket, audio, rx, &mut updates).await
+    })
+    .await
 }
 
 /// secp128r1 (SEC 2 OID 1.3.132.0.28). Common crypto libraries omit this
@@ -1205,6 +1168,57 @@ mod tests {
     }
 
     #[test]
+    fn reject_oversized_decompressed_reply() {
+        let compressed = compress(&vec![0; MAX_RESULT + 1]).unwrap();
+        assert!(compressed.len() < MAX_RESULT);
+        assert_eq!(decompress(&compressed), Err(Failure::Protocol));
+    }
+
+    #[test]
+    fn replay_of_a_closed_minute_uses_the_same_chunks_as_live_audio() {
+        let mut audio = Audio::default();
+        let mut live = Vec::new();
+        for i in 0..600 {
+            let offset = audio.data.len();
+            audio.data.extend_from_slice(&[i as u8; CHUNK_PCM]);
+            let (range, last) = next_chunk(&audio, offset).unwrap();
+            assert!(!last);
+            assert_eq!(range, offset..offset + CHUNK_PCM);
+            live.push(range);
+        }
+        let end = audio.data.len();
+        assert!(next_chunk(&audio, end).is_none());
+        audio.done = true;
+        assert_eq!(next_chunk(&audio, end), Some((end..end, true)));
+
+        let mut offset = 0;
+        for expected in live {
+            let (range, last) = next_chunk(&audio, offset).unwrap();
+            assert!(!last);
+            assert_eq!(range, expected);
+            offset = range.end;
+        }
+        assert_eq!(next_chunk(&audio, offset), Some((end..end, true)));
+    }
+
+    #[test]
+    fn only_the_final_chunk_may_contain_a_short_frame() {
+        for tail in [2, PACKET, PACKET + 2, CHUNK_PCM - 2] {
+            let mut audio = Audio {
+                data: vec![0; CHUNK_PCM + tail],
+                done: false,
+            };
+            assert!(next_chunk(&audio, CHUNK_PCM).is_none());
+            audio.done = true;
+            assert_eq!(next_chunk(&audio, 0), Some((0..CHUNK_PCM, false)));
+            assert_eq!(
+                next_chunk(&audio, CHUNK_PCM),
+                Some((CHUNK_PCM..CHUNK_PCM + tail, true))
+            );
+        }
+    }
+
+    #[test]
     fn frames_encode_silence() {
         let mut encoder = OpusEncoder::new().unwrap();
         let frame = encode_frame(&mut encoder, &[0; PACKET]).unwrap();
@@ -1237,7 +1251,7 @@ mod tests {
                 if tx.send(chunk.to_vec()).await.is_err() {
                     break;
                 }
-                sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         });
         let partials = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));

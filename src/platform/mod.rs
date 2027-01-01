@@ -73,6 +73,9 @@ impl Bridge for System {
             }
         }
     }
+    fn abandon_recording(&mut self) -> bool {
+        self.job.take().is_some_and(dictation::Job::abandon)
+    }
     fn current(&self) -> Option<String> {
         self.inputs.current()
     }

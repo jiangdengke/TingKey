@@ -7,10 +7,21 @@ use crate::{
 };
 use tracing::{debug, warn};
 
+pub fn timeout_message(retained: bool) -> &'static str {
+    if retained {
+        "识别超时，已保留当前文字"
+    } else {
+        "识别超时，请检查网络后重试"
+    }
+}
+
 pub trait Bridge {
     fn record(&mut self, cfg: &Config) -> Result<(), &'static str>;
     fn end_recording(&mut self);
+    /// Only explicit Escape may undo text in another application.
     fn cancel_recording(&mut self);
+    /// Disconnect the worker. Return true only for verified, retained text.
+    fn abandon_recording(&mut self) -> bool;
     fn current(&self) -> Option<String>;
     fn target(&self, current: &str, requested: &str) -> Result<Target, &'static str>;
     fn select(&self, id: &str) -> bool;
@@ -159,10 +170,14 @@ impl Machine {
             (_, Press) if !self.latched() => {}
             (_, Other) if self.latched() => {}
             (Phase::Recording, Other) => {
-                io.cancel_recording();
+                io.abandon_recording();
                 self.clear();
             }
-            (Phase::Recording, _) => self.enter(Phase::Tail, Some(now + cfg.stop_delay_ms)),
+            (Phase::Recording, _) => {
+                // A late release cannot extend the five-minute capture limit.
+                let tail = now + cfg.stop_delay_ms;
+                self.enter(Phase::Tail, Some(self.due.unwrap_or(tail).min(tail)));
+            }
             (_, signal) => self.stop(signal == Escape, now, cfg, io),
         }
     }
@@ -308,8 +323,7 @@ impl Machine {
                 self.enter(Phase::Transcribing, Some(now + 45_000));
             }
             Phase::Transcribing => {
-                io.cancel_recording();
-                self.fail("识别超时，请检查网络后重试");
+                self.fail(timeout_message(io.abandon_recording()));
             }
             Phase::Switching => {
                 self.source_changed(now, cfg, io);
@@ -370,7 +384,7 @@ impl Machine {
     /// Pause, sleep, event-tap failure and termination do not leave held keys.
     pub fn interrupt(&mut self, io: &mut impl Bridge) {
         if self.streaming() {
-            io.cancel_recording();
+            io.abandon_recording();
             self.clear();
             return;
         }

@@ -191,7 +191,11 @@ impl Focus {
                 return None;
             }
             let element = attr(&app, ns_string!("AXFocusedUIElement")).ok()?;
-            if CFGetTypeID(element.raw()) != AXUIElementGetTypeID() {
+            // Final-only input queries this element too. Bound those calls
+            // even when live draft creation is disabled for this app.
+            if CFGetTypeID(element.raw()) != AXUIElementGetTypeID()
+                || AXUIElementSetMessagingTimeout(element.raw(), 0.05) != 0
+            {
                 return None;
             }
             Some(Self {
@@ -223,9 +227,6 @@ impl Focus {
     }
     pub fn draft(&self, bundle: Option<&str>) -> Result<Draft, &'static str> {
         let e = self.element.raw();
-        if unsafe { AXUIElementSetMessagingTimeout(e, 0.05) } != 0 {
-            return Err("无法设置输入框响应超时");
-        }
         let role = attr(&self.element, ns_string!("AXRole")).map_err(|_| "无法识别控件类型")?;
         let multiline = equals(&role, ns_string!("AXTextArea"));
         if !multiline

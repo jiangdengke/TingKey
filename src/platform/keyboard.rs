@@ -227,9 +227,12 @@ fn post(events: &[Owned]) {
     }
 }
 
-pub(super) fn paste() -> Result<(), &'static str> {
+pub(super) fn paste(
+    validate: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let chord: Hotkey = "LeftCommand+V".parse().map_err(|_| "粘贴键配置错误")?;
     let (down, up) = events(&chord).ok_or("无法构造粘贴事件")?;
+    validate()?;
     post(&down);
     post(&up);
     Ok(())
@@ -260,8 +263,13 @@ fn unicode_events(text: &str) -> Option<Vec<Owned>> {
     }
 }
 
-pub(super) fn type_text(text: &str) -> Result<(), &'static str> {
+pub(super) fn type_text(
+    text: &str,
+    validate: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let events = unicode_events(text).ok_or("无法构造文字输入事件")?;
+    // A long transcript may take time to encode. Recheck before posting.
+    validate()?;
     post(&events);
     Ok(())
 }

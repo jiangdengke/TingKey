@@ -19,6 +19,7 @@ struct Fake {
     reject: bool,
     unavailable: bool,
     delayed_restore: bool,
+    retained: bool,
     audio: Vec<&'static str>,
 }
 impl Bridge for Fake {
@@ -34,6 +35,10 @@ impl Bridge for Fake {
     }
     fn cancel_recording(&mut self) {
         self.audio.push("cancel");
+    }
+    fn abandon_recording(&mut self) -> bool {
+        self.audio.push("abandon");
+        self.retained
     }
     fn current(&self) -> Option<String> {
         Some(self.id.borrow().clone())
@@ -524,7 +529,7 @@ fn direct_double_tap_and_automatic_limits() {
     r.advance(300_000);
     r.phase(Transcribing);
     r.m.asr_done(Ok(()));
-    assert_eq!(r.io.audio, ["start", "stop", "cancel", "start", "stop"]);
+    assert_eq!(r.io.audio, ["start", "stop", "abandon", "start", "stop"]);
 }
 
 #[test]
@@ -548,7 +553,7 @@ fn direct_shortcuts_early_releases_and_device_errors() {
     r.hold();
     r.m.interrupt(&mut r.io);
     r.phase(Idle);
-    assert_eq!(r.io.audio, ["start", "cancel", "start", "cancel"]);
+    assert_eq!(r.io.audio, ["start", "abandon", "start", "abandon"]);
 }
 
 #[test]
@@ -576,4 +581,38 @@ fn right_command_flags_only_crosses_threshold_and_releases_once() {
         r.phase(Transcribing);
         assert_eq!(r.io.audio, ["start", "stop"]);
     }
+}
+
+#[test]
+fn timeout_keeps_verified_text_and_rejects_late_delivery() {
+    for backend in [Backend::Asr, Backend::Wetype] {
+        for retained in [false, true] {
+            let mut r = Rig::direct();
+            r.c.backend = backend;
+            r.io.retained = retained;
+            r.hold();
+            r.send(Release);
+            r.advance(r.c.stop_delay_ms);
+            r.advance(44_999);
+            r.phase(Transcribing);
+            r.advance(1);
+            r.phase(Idle);
+            r.m.asr_done(Ok(()));
+            assert_eq!(r.io.audio, ["start", "stop", "abandon"]);
+            assert_eq!(r.m.error.unwrap().contains("已保留"), retained);
+        }
+    }
+}
+
+#[test]
+fn release_near_capture_limit_does_not_overrun_the_replay_buffer() {
+    let mut r = Rig::direct();
+    r.c.stop_delay_ms = 2_000;
+    r.hold();
+    r.advance(299_900);
+    r.send(Release);
+    r.phase(Tail);
+    r.advance(100);
+    r.phase(Transcribing);
+    assert_eq!(r.io.audio, ["start", "stop"]);
 }

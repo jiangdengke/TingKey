@@ -435,3 +435,30 @@ fn late_selection_never_overwrites_a_manual_change_or_replays_a_cancelled_edit()
     assert_eq!(e.field.text(), "原文开门");
     assert_eq!(*e.field.writes.borrow(), ["开会"]);
 }
+
+#[test]
+fn timeout_preserves_text_without_applying_a_pending_revision() {
+    let e = Delayed::new("甲乙", 1);
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "下午三点").unwrap();
+    e.settle(&mut d);
+    d.update(&e, "下午四点").unwrap();
+    e.flush();
+    assert!(d.preserve(&e));
+    e.flush();
+    assert_eq!(e.field.text(), "甲下午三点乙");
+    assert_eq!(*e.field.selection.borrow(), 5..5);
+    assert_eq!(*e.field.writes.borrow(), ["下午三点"]);
+}
+
+#[test]
+fn timeout_does_not_claim_missing_or_user_edited_text() {
+    let e = Field::new("原文", 2);
+    assert!(!Draft::begin(&e).unwrap().preserve(&e));
+    let mut d = Draft::begin(&e).unwrap();
+    d.update(&e, "草稿").unwrap();
+    e.select(1..3);
+    assert!(!d.preserve(&e));
+    assert_eq!(*e.selection.borrow(), 1..3);
+    assert_eq!(e.text(), "原文草稿");
+}

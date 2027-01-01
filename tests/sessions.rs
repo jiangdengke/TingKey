@@ -464,6 +464,23 @@ fn direct_does_not_require_input_method_or_synthetic_key() {
 }
 
 #[test]
+fn wetype_records_directly_without_input_method_or_synthetic_key() {
+    let mut r = Rig::direct();
+    r.c.backend = Backend::Wetype;
+    r.hold();
+    r.phase(Recording);
+    r.change("user-choice");
+    r.send(Release);
+    r.advance(r.c.stop_delay_ms);
+    r.phase(Transcribing);
+    r.m.asr_done(Ok(()));
+    r.phase(Idle);
+    assert_eq!(r.io.audio, ["start", "stop"]);
+    r.selections(&[]);
+    assert!(r.io.edges.is_empty());
+}
+
+#[test]
 fn direct_escape_kills_job_and_ignores_late_response() {
     for phase in [Recording, Tail, Transcribing] {
         let mut r = Rig::direct();

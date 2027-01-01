@@ -15,7 +15,13 @@ pub use permissions::{Permission, Permissions};
 
 use objc2_service_management::{SMAppService, SMAppServiceStatus as Status};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tingkey::{asr::Keys, config::Config, hotkey::Hotkey, state_machine::Bridge, voice::Target};
+use tingkey::{
+    asr::Keys,
+    config::{Backend, Config},
+    hotkey::Hotkey,
+    state_machine::Bridge,
+    voice::Target,
+};
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -44,7 +50,11 @@ pub struct System {
 }
 impl Bridge for System {
     fn record(&mut self, cfg: &Config) -> Result<(), &'static str> {
-        let keys = self.keys.clone().ok_or("请先设置语音识别密钥")?;
+        let keys = if cfg.backend == Backend::Asr {
+            Some(self.keys.clone().ok_or("请先设置语音识别密钥")?)
+        } else {
+            None
+        };
         self.job = Some(dictation::Job::begin(cfg, keys)?);
         Ok(())
     }

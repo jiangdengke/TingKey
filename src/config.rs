@@ -19,6 +19,13 @@ pub const DEFAULT_TOML: &str = include_str!("../config.example.toml");
 pub enum Backend {
     Asr,
     Ime,
+    Wetype,
+}
+impl Backend {
+    /// Direct backends record audio themselves and network the result.
+    pub fn direct(self) -> bool {
+        matches!(self, Backend::Asr | Backend::Wetype)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -89,7 +96,7 @@ impl Config {
     /// Decide before the first partial. Replaying a whole sentence after an
     /// unacknowledged write could duplicate text the editor already accepted.
     pub fn live_input_for(&self, bundle_id: Option<&str>) -> bool {
-        self.backend == Backend::Asr
+        self.backend.direct()
             && self.output == Output::Unicode
             && self.live_input
             && !bundle_id.is_some_and(|id| {
@@ -111,12 +118,13 @@ impl Config {
         }) {
             return Err("final_only_apps 需要填写应用的完整 Bundle ID".into());
         }
-        if cfg.resource_id.is_empty()
-            || cfg.resource_id.len() > 128
-            || !cfg
-                .resource_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        if cfg.backend == Backend::Asr
+            && (cfg.resource_id.is_empty()
+                || cfg.resource_id.len() > 128
+                || !cfg
+                    .resource_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
         {
             return Err("请填写有效的火山引擎资源 ID".into());
         }

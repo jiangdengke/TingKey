@@ -283,6 +283,23 @@ fn stale_side_bits_do_not_block_a_real_chord_or_fake_a_press() {
 }
 
 #[test]
+fn wetype_is_a_direct_backend_without_volcengine_fields() {
+    use tingkey::config::Backend;
+    let cfg = Config::parse("backend='wetype'").unwrap();
+    assert_eq!(cfg.backend, Backend::Wetype);
+    assert!(cfg.backend.direct());
+    assert!(cfg.live_input_for(Some("com.example.editor")));
+    assert!(!cfg.live_input_for(Some("com.nousresearch.hermes")));
+    let cfg =
+        Config::parse("backend='wetype'\nresource_id=''\nvoice_hotkey='RightCommand'").unwrap();
+    assert_eq!(cfg.backend, Backend::Wetype);
+    assert!(
+        Config::parse("backend='ime'\ntrigger_hotkey='RightCommand'\nvoice_hotkey='RightCommand'")
+            .is_err()
+    );
+}
+
+#[test]
 fn direct_settings_do_not_store_credentials_or_accept_header_injection() {
     use tingkey::config::{Backend, Output};
     let cfg =

@@ -87,7 +87,7 @@ struct Step {
 }
 impl State<'_> {
     fn asr(&self) -> bool {
-        self.config.backend == Backend::Asr
+        self.config.backend.direct()
     }
     fn steps(&self) -> [Step; 4] {
         use Status::*;
@@ -101,20 +101,32 @@ impl State<'_> {
                 tag: menu::CONFIG,
             }
         } else {
+            let (title, detail) = match self.config.backend {
+                Backend::Asr => (
+                    "直连豆包语音",
+                    match self.available {
+                        false => self
+                            .credential_error
+                            .unwrap_or("填写火山引擎密钥，无需安装豆包输入法。"),
+                        true => "密钥已配置，首次录音时由火山引擎验证。",
+                    },
+                ),
+                Backend::Wetype => (
+                    "微信输入法 · 协议直连",
+                    "无需登录或安装输入法，首次录音时连接微信输入法识别服务。",
+                ),
+                Backend::Ime => (
+                    "豆包输入法 · 兼容模式",
+                    if self.available {
+                        "已找到可用输入法，请确认语音键与豆包一致。"
+                    } else {
+                        "请安装并启用豆包输入法，或切换到直连模式。"
+                    },
+                ),
+            };
             Step {
-                title: if direct {
-                    "直连豆包语音"
-                } else {
-                    "豆包输入法 · 兼容模式"
-                },
-                detail: match (direct, self.available) {
-                    (true, false) => self
-                        .credential_error
-                        .unwrap_or("填写火山引擎密钥，无需安装豆包输入法。"),
-                    (true, true) => "密钥已配置，首次录音时由火山引擎验证。",
-                    (false, true) => "已找到可用输入法，请确认语音键与豆包一致。",
-                    (false, false) => "请安装并启用豆包输入法，或切换到直连模式。",
-                },
+                title,
+                detail,
                 status: if self.available {
                     Configured
                 } else {
@@ -126,7 +138,10 @@ impl State<'_> {
         let microphone = Step {
             title: "麦克风",
             detail: if direct {
-                "触发后录音，音频会发送给火山引擎识别。"
+                match self.config.backend {
+                    Backend::Wetype => "触发后录音，音频会发送给微信输入法识别服务。",
+                    _ => "触发后录音，音频会发送给火山引擎识别。",
+                }
             } else {
                 "由豆包输入法负责录音，听键无需此权限。"
             },

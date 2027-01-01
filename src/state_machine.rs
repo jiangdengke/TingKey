@@ -1,7 +1,7 @@
 //! All time values are monotonic milliseconds. Exactly one phase owns a deadline.
 //! A stale timer always consults the current deadline before doing any work.
 use crate::{
-    config::{Backend, Config},
+    config::Config,
     hotkey::Signal,
     voice::{Activation, Strategy, Target},
 };
@@ -169,7 +169,7 @@ impl Machine {
 
     fn start(&mut self, latched: bool, now: u64, cfg: &Config, io: &mut impl Bridge) {
         self.first_up = None;
-        if cfg.backend == Backend::Asr {
+        if cfg.backend.direct() {
             return match io.record(cfg) {
                 Ok(()) => {
                     self.hands_free = latched;

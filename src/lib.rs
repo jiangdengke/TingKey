@@ -5,3 +5,4 @@ pub mod hotkey;
 pub mod inline;
 pub mod state_machine;
 pub mod voice;
+pub mod wetype;

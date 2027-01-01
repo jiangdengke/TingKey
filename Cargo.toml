@@ -1,6 +1,6 @@
 [package]
 name = "tingkey"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 description = "听键 · 按住说话，松手成字。"
 publish = false
@@ -8,6 +8,12 @@ publish = false
 [dependencies]
 serde_json = "1"
 flate2 = "1"
+aes = "0.8"
+md-5 = "0.10"
+sha2 = "0.10"
+snap = "1"
+rand = "0.8"
+audiopus_sys = { version = "0.2", features = ["static"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "io-util"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

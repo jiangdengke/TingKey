@@ -64,10 +64,10 @@ fn main() -> std::process::ExitCode {
                 }
             );
             let cfg = cfg.unwrap_or_default();
-            let asr = cfg.backend == tingkey::config::Backend::Asr;
-            println!("{}", platform::Permissions::check().report(asr));
-            if asr {
-                println!(
+            let direct = cfg.backend.direct();
+            println!("{}", platform::Permissions::check().report(direct));
+            match cfg.backend {
+                tingkey::config::Backend::Asr => println!(
                     "火山引擎流式识别 · {} · {:?} · {}\n无需安装豆包输入法。诊断不读取钥匙串、不录音、不联网。",
                     cfg.resource_id,
                     cfg.output,
@@ -76,14 +76,24 @@ fn main() -> std::process::ExitCode {
                     } else {
                         "识别结束后输出"
                     }
-                );
-            } else {
-                let inputs = platform::Inputs::new(mtm, paths.home);
-                println!(
-                    "当前输入源 {}\n{}",
-                    inputs.current().as_deref().unwrap_or("未知"),
-                    inputs.diagnosis(&cfg)
-                );
+                ),
+                tingkey::config::Backend::Wetype => println!(
+                    "微信输入法协议直连 · {:?} · {}\n无需登录，无需安装豆包输入法。诊断不录音、不联网。",
+                    cfg.output,
+                    if cfg.live_input && cfg.output == tingkey::config::Output::Unicode {
+                        "支持时实时输入"
+                    } else {
+                        "识别结束后输出"
+                    }
+                ),
+                tingkey::config::Backend::Ime => {
+                    let inputs = platform::Inputs::new(mtm, paths.home);
+                    println!(
+                        "当前输入源 {}\n{}",
+                        inputs.current().as_deref().unwrap_or("未知"),
+                        inputs.diagnosis(&cfg)
+                    );
+                }
             }
         });
         return std::process::ExitCode::SUCCESS;

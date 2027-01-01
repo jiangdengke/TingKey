@@ -1,5 +1,5 @@
 # TingKey · 听键。修改后保存即可生效，时间单位为毫秒。
-backend = "asr"                 # asr 直连豆包语音；ime 使用已安装的豆包输入法
+backend = "asr"                 # asr 直连豆包语音；ime 使用已安装的豆包输入法；wetype 直连微信输入法识别协议（无需登录）
 # 在菜单「语音识别设置」中保存密钥到 Mac 钥匙串，请勿在此写入密钥。
 # 默认使用流式语音识别 2.0 小时版，请与账号已开通的资源保持一致。
 resource_id = "volc.seedasr.sauc.duration"

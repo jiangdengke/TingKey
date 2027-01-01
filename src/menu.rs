@@ -239,8 +239,16 @@ impl RecognitionForm {
         };
         let backend = choice(
             "识别方式",
-            &["直连豆包语音（火山引擎）", "豆包输入法（兼容模式）"],
-            isize::from(cfg.backend == Backend::Ime),
+            &[
+                "直连豆包语音（火山引擎）",
+                "豆包输入法（兼容模式）",
+                "微信输入法（协议直连）",
+            ],
+            match cfg.backend {
+                Backend::Asr => 0,
+                Backend::Ime => 1,
+                Backend::Wetype => 2,
+            },
             147.,
         );
         let output = choice(
@@ -285,15 +293,21 @@ impl RecognitionForm {
         }
     }
     fn save(&self, path: &Path) -> Result<(), String> {
-        let direct = self.backend.indexOfSelectedItem() == 0;
+        let mode = self.backend.indexOfSelectedItem();
+        let direct = mode == 0;
         let selected = self.output.indexOfSelectedItem();
         let output = match selected {
             2 => "paste",
             3 => "copy",
             _ => "unicode",
         };
+        let backend = match mode {
+            0 => "asr",
+            1 => "ime",
+            _ => "wetype",
+        };
         let mut values = vec![
-            ("backend", Value::from(if direct { "asr" } else { "ime" })),
+            ("backend", Value::from(backend)),
             ("output", output.into()),
             (
                 "resource_id",
@@ -328,7 +342,7 @@ pub fn recognition(mtm: MainThreadMarker, cfg: &Config, path: &Path) -> Option<R
     let alert = dialog(
         mtm,
         "语音识别设置",
-        "直连会将录音和热词发送到火山引擎，可能产生费用。使用已开通的资源 ID 和 API Key，或旧版 App ID 与 Access Token。凭据保存在钥匙串，两项留空保留原值。\n\n兼容模式仅需安装并启用豆包输入法。",
+        "直连豆包语音会把录音和热词发送到火山引擎，可能产生费用。使用已开通的资源 ID 和 API Key，或旧版 App ID 与 Access Token。凭据保存在钥匙串，两项留空保留原值。\n\n兼容模式仅需安装并启用豆包输入法。微信输入法直连使用微信输入法识别服务，无需登录，也无需安装输入法。",
     );
     let form = RecognitionForm::new(mtm, cfg);
     alert.setAccessoryView(Some(&form.view));

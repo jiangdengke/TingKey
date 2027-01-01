@@ -180,15 +180,15 @@ impl App {
         self.tap = None;
     }
     fn detect(&mut self) {
-        if self.cfg.backend == Backend::Asr {
-            self.available = self.system.keys.is_some();
-            return;
-        }
-        self.available = self
-            .system
-            .inputs
-            .target("", &self.cfg.input_source_id)
-            .is_ok();
+        self.available = match self.cfg.backend {
+            Backend::Asr => self.system.keys.is_some(),
+            Backend::Wetype => true,
+            Backend::Ime => self
+                .system
+                .inputs
+                .target("", &self.cfg.input_source_id)
+                .is_ok(),
+        };
     }
     fn refresh(&mut self) {
         self.access = Permissions::check();
@@ -203,7 +203,7 @@ impl App {
             && !self.paused
             && !self.sleeping
             && !self.dialog
-            && self.access.ready_for(self.cfg.backend == Backend::Asr)
+            && self.access.ready_for(self.cfg.backend.direct())
             && self.available;
         if !wanted && self.tap.is_some() {
             self.close_tap();
@@ -280,7 +280,7 @@ impl App {
             }
             return ("未找到可用的豆包输入法", WARN);
         }
-        if !self.access.ready_for(self.cfg.backend == Backend::Asr) {
+        if !self.access.ready_for(self.cfg.backend.direct()) {
             return ("需要系统权限", Symbol("lock"));
         }
         if self.tap.is_none() {
@@ -633,7 +633,7 @@ pub fn tap_disabled() {
 }
 pub fn source_changed(enabled: bool) {
     with(|a| {
-        if a.cfg.backend == Backend::Asr {
+        if a.cfg.backend.direct() {
             return;
         }
         if enabled {
@@ -731,7 +731,7 @@ fn action(tag: isize, mtm: MainThreadMarker) {
             menu::message(
                 mtm,
                 concat!("TingKey · 听键  ", env!("CARGO_PKG_VERSION")),
-                "按住说话，松手成字。\n\n直连模式会将麦克风音频与热词发送给火山引擎识别。听键不保存录音或识别历史。兼容模式由已安装的豆包输入法识别。",
+                "按住说话，松手成字。\n\n直连模式会将麦克风音频与热词发送给火山引擎识别；微信输入法直连会把音频发送给微信输入法识别服务。听键不保存录音或识别历史。兼容模式由已安装的豆包输入法识别。",
             );
             None
         }
@@ -812,7 +812,7 @@ fn setup_action(tag: isize, mtm: MainThreadMarker) {
                 // Save before the system prompt can quit and reopen us.
                 a.update_visits(|visits, _| visits.visit(permission));
             }
-            a.cfg.backend == Backend::Asr
+            a.cfg.backend.direct()
         }) else {
             return;
         };
@@ -898,7 +898,7 @@ define_class!(
                     }
                     a.schedule();
                 }
-                info!(available = a.available, ready = a.access.ready_for(a.cfg.backend==Backend::Asr), "TingKey started");
+                info!(available = a.available, ready = a.access.ready_for(a.cfg.backend.direct()), "TingKey started");
             });
         }
 

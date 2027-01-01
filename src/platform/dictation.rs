@@ -5,6 +5,7 @@ use super::{
     editor::{Focus, bundle_id, foreground, secure},
     keyboard,
 };
+use futures_util::future::Either;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::{
@@ -16,8 +17,9 @@ use std::{
 };
 use tingkey::{
     asr::{self, Keys},
-    config::{Config, Output},
+    config::{Backend, Config, Output},
     inline::Draft,
+    wetype,
 };
 use tokio::sync::oneshot;
 
@@ -59,7 +61,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn begin(cfg: &Config, keys: Keys) -> Result<Self, &'static str> {
+    pub fn begin(cfg: &Config, keys: Option<Keys>) -> Result<Self, &'static str> {
         if audio::access() != audio::Access::Allowed {
             return Err("请先授权麦克风");
         }
@@ -93,6 +95,7 @@ impl Job {
         let worker_progress = progress.clone();
         let resource = cfg.resource_id.clone();
         let words = cfg.hotwords.clone();
+        let backend = cfg.backend;
         std::thread::Builder::new()
             .name("TingKey ASR".into())
             .spawn(move || {
@@ -105,7 +108,7 @@ impl Job {
                             tokio::select! {
                                 biased;
                                 _ = cancel_rx => Err("已取消"),
-                                answer = run(keys, resource, words, worker_progress, stop_rx, updates) => answer,
+                                answer = run(backend, keys, resource, words, worker_progress, stop_rx, updates) => answer,
                             }
                         })
                     });
@@ -297,7 +300,8 @@ impl Drop for Job {
 }
 
 async fn run(
-    keys: Keys,
+    backend: Backend,
+    keys: Option<Keys>,
     resource: String,
     words: Vec<String>,
     progress: Arc<audio::Progress>,
@@ -312,7 +316,22 @@ async fn run(
     let _ = progress.started.set(Instant::now());
     dispatch2::DispatchQueue::main().exec_async(crate::app::recording_changed);
     let publish = partial.map(|slot| move |text: &str| slot.publish(text));
-    let request = asr::transcribe(&keys, &resource, &words, rx, publish);
+    let request = match backend {
+        Backend::Asr => {
+            let keys = keys.ok_or("请先设置语音识别密钥")?;
+            Either::Left(async move {
+                asr::transcribe(&keys, &resource, &words, rx, publish)
+                    .await
+                    .map_err(asr::Failure::message)
+            })
+        }
+        Backend::Wetype => Either::Right(async move {
+            wetype::transcribe(rx, publish)
+                .await
+                .map_err(wetype::Failure::message)
+        }),
+        Backend::Ime => return Err("当前识别方式不使用直连"),
+    };
     tokio::pin!(request);
     let mut health = tokio::time::interval(Duration::from_millis(250));
     let mut last_count = 0;
@@ -327,7 +346,7 @@ async fn run(
                 // task drains all queued audio before its final packet.
                 drop(active);
             }
-            result = &mut request => return result.map_err(asr::Failure::message),
+            result = &mut request => return result,
             _ = health.tick(), if recorder.is_some() => {
                 let active = recorder.as_ref().expect("recording");
                 if active.failed() { return Err("录音缓冲区已满或设备异常"); }
